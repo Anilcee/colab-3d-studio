@@ -18,29 +18,48 @@ CLOUDFLARED_LINUX_URL = (
 )
 
 
-def ensure_cloudflared(bin_dir: Path) -> Path:
-    """Return path to cloudflared binary, downloading on Linux/Colab if missing."""
+def ensure_cloudflared(bin_dir: Path, drive_cache_dir: Optional[Path] = None) -> Path:
+    """Return path to executable cloudflared on local SSD, caching binary on Google Drive."""
     existing = shutil.which("cloudflared")
     if existing:
         return Path(existing)
     bin_dir.mkdir(parents=True, exist_ok=True)
-    target = bin_dir / ("cloudflared.exe" if platform.system() == "Windows" else "cloudflared")
-    if target.exists():
+    fname = "cloudflared.exe" if platform.system() == "Windows" else "cloudflared"
+    target = bin_dir / fname
+    if target.exists() and target.stat().st_size > 1_000_000:
+        if platform.system() != "Windows":
+            target.chmod(target.stat().st_mode | stat.S_IEXEC)
         return target
+
     if platform.system() != "Linux":
         raise RuntimeError(
             "cloudflared not found in PATH. Install cloudflared or use localhost directly."
         )
-    urllib.request.urlretrieve(CLOUDFLARED_LINUX_URL, target)
+
+    # Check persistent Google Drive cache first so we don't re-download every Colab session
+    cached_bin = (drive_cache_dir / fname) if drive_cache_dir is not None else None
+    if cached_bin is not None and cached_bin.is_file() and cached_bin.stat().st_size > 1_000_000:
+        shutil.copyfile(cached_bin, target)
+    else:
+        part = target.with_suffix(".part")
+        urllib.request.urlretrieve(CLOUDFLARED_LINUX_URL, part)
+        part.replace(target)
+        if cached_bin is not None:
+            cached_bin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(target, cached_bin)
+
     target.chmod(target.stat().st_mode | stat.S_IEXEC)
     return target
 
 
 def start_cloudflared_tunnel(
-    port: int, bin_dir: Path, timeout_lines: int = 120
+    port: int,
+    bin_dir: Path,
+    timeout_lines: int = 120,
+    drive_cache_dir: Optional[Path] = None,
 ) -> Tuple[subprocess.Popen, str]:
     """Start a quick Cloudflare Tunnel pointing to localhost:port and return (process, public_url)."""
-    binary = ensure_cloudflared(bin_dir)
+    binary = ensure_cloudflared(bin_dir, drive_cache_dir=drive_cache_dir)
     proc = subprocess.Popen(
         [str(binary), "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
         stdout=subprocess.PIPE,

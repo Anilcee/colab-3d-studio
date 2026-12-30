@@ -72,6 +72,19 @@ async function fetchStatus() {
   const res = await fetch('/api/status');
   const data = await res.json();
   el('gpu-label').textContent = `GPU: ${data.gpu.name}${data.gpu.vram_gb ? ` (${data.gpu.vram_gb} GB)` : ''}`;
+  const snaps = Object.values(data.snapshots || {});
+  const cachedSnaps = snaps.filter((s) => s.cached);
+  const snapEl = el('snapshot-label');
+  if (snapEl) {
+    if (cachedSnaps.length > 0) {
+      snapEl.textContent = `⚡ Drive Önbellek: ${cachedSnaps.length} ortam hazır`;
+      snapEl.className = 'px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-800 text-[11px] text-emerald-300';
+      snapEl.title = cachedSnaps.map((s) => `${s.label} (${s.size_mb} MB)`).join('\n');
+    } else {
+      snapEl.textContent = 'Drive Önbellek: İlk kurulumda kaydedilecek';
+      snapEl.title = 'Her motor sadece ilk çalıştırmada kurulur ve Drive içine tek .tar.zst dosyası olarak paketlenir (~20 sn açılış).';
+    }
+  }
   const badge = el('mode-badge');
   if (data.demo_mode) {
     badge.textContent = 'Demo / Yerel Mod';

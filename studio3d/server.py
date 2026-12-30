@@ -29,6 +29,7 @@ from studio3d.config import DEFAULT_MV_ANGLES, PROFILES, QUALITY_PRESETS, Studio
 from studio3d.cv_tools import align_multiview_images, run_post_gen_qa
 from studio3d.mesh_ops import build_demo_humanoid_glb, inspect_glb, load_trimesh
 from studio3d.review import generate_review_sheet
+from studio3d.workers.snapshots import list_snapshot_statuses
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -158,6 +159,7 @@ def create_app(
             },
             "engines": ["pixal3d_mv", "pixal3d", "trellis2"],
             "rig_engines": ["make_it_animatable", "skintokens"],
+            "snapshots": list_snapshot_statuses(paths.snapshots),
         }
 
     @app.post("/api/preflight")
@@ -542,7 +544,9 @@ def main() -> None:
         from studio3d.tunnel import start_cloudflared_tunnel
 
         paths = detect_paths(workspace_dir=args.workspace, demo_mode=args.demo)
-        tunnel_proc, public_url = start_cloudflared_tunnel(args.port, paths.local_scratch / "bin")
+        tunnel_proc, public_url = start_cloudflared_tunnel(
+            args.port, paths.local_scratch / "bin", drive_cache_dir=paths.cache / "bin"
+        )
         print(f"\n=== Colab 3D Studio Public URL: {public_url} ===\n", flush=True)
 
     try:

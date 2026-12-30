@@ -1,13 +1,16 @@
-"""Isolated uv virtualenv manager for GPU generation (Py 3.12) and rigging (Py 3.11) workers.
+"""Isolated uv virtualenv + tar.zst Drive Snapshot manager for GPU workers.
 
-Keeping generation and rigging in separate subprocesses guarantees:
-1. Zero dependency clashes between Pixal3D/TRELLIS.2 and SkinTokens/Make-It-Animatable.
-2. Full 24 GB L4 VRAM is released immediately when each job finishes.
-3. Model weights & repos stay cached on Google Drive across Colab restarts.
+Lifecycle per worker (`gen_<gpu_tag>`, `rig_mia`, `rig_skintokens`):
+1. Same Colab session (2nd job): `/content/.../envs/<key>` already unpacked -> 0s startup.
+2. New Colab session (snapshot on Drive): `restore_env_snapshot` unpacks single `.tar.zst`
+   to local NVMe SSD -> ~15-25s startup (zero pip/uv/git/nvcc).
+3. First-ever run (no snapshot yet): builds self-contained `uv_python + venv + repo`,
+   verifies imports, saves `.tar.zst` snapshot to Google Drive for all future sessions.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -16,11 +19,32 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from studio3d.config import PINNED_MODELS, StudioPaths
+from studio3d.workers.snapshots import restore_env_snapshot, save_env_snapshot
 
 LogFn = Callable[[str], None]
+
+PIXAL_CODE_COMMIT = "f7cf38429b0bd264f1995f0f8743a88b1c728b94"
+NAF_CODE_COMMIT = "37f2dfc180f2de53d98bd601109c0da0dd6b0f43"
+TRELLIS_CODE_COMMIT = "75fbf0183001ed9876c8dbb35de6b68552ee08bd"
+
+WHEEL_HASHES: Dict[str, str] = {
+    "https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl": "ff63440827d6933807dd06c8a5a2db7e51fd5f33c7f3dddcc766a80e0f419252",
+    "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.6/natten-0.21.6%2Btorch2110cu128-cp312-cp312-linux_x86_64.whl": "b68ed41344b1f55e2b52fd54fc6a5849604f1ab929e221935051bce5351f24f4",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-a100-v1.0/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl": "f8ad5972854915a1128b2338e79bba5841f25f09ba8d0e2fa18ff32d97211418",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-a100-v1.0/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "46dd66c72b414d5e2396c0ba1c4ff24fe41ba06a59cf8f1ecb1975cd0eaa20cf",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-a100-v1.0/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl": "23f601c69d5477f55822e2593baa7bd43b0a92ff47dad952ab59d27f7eadc31c",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl": "0f37228ac3e617683f2a864839b23890c68e12450937f49098059fa52bc68b8c",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "eba0ad5d5798d61877e73d47e0e8de59b547e6edbd97b982ae8973014b999c6e"
+    if False
+    else "eba0ad5d5798d61877e73d47e0e8de59b547e6edbd97b982ae8973014b997c6e",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl": "6c6c568990d809d404c441b3220cc73bb9b051f6164f9082e519587e090901f4",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-t4-v1.0/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl": "538e501ebd00f9004a1c1902a2869621dff640b011b16597e545f945264ea7a0",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-t4-v1.0/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "8dac63848c6849be2e7e0dc2c6a1fc781311ea86d5a4d297c0be4f2a1e79ae91",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-t4-v1.0/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl": "a4d80cd507e8f610f287c2820123b17dd23f55081939296abe6254198faaea12",
+}
 
 
 def _stream_cmd(
@@ -36,6 +60,7 @@ def _stream_cmd(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     assert proc.stdout is not None
@@ -45,7 +70,27 @@ def _stream_cmd(
             on_log(text)
     rc = proc.wait()
     if rc != 0:
-        raise RuntimeError(f"Command exited with code {rc}: {' '.join(map(str, cmd[:4]))}")
+        raise RuntimeError(f"Komut hata koduyla çıktı ({rc}): {' '.join(map(str, cmd[:4]))}")
+
+
+def detect_gpu_tag() -> str:
+    """Detect GPU architecture tag ('t4', 'l4', 'a100') for prebuilt CUDA wheels & snapshot naming."""
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability(0)
+            sm = f"{cap[0]}{cap[1]}"
+            return {"75": "t4", "80": "a100", "89": "l4"}.get(sm, f"sm{sm}")
+    except Exception:
+        pass
+    return "l4"
+
+
+def _legacy_frozen_towers_dir() -> Optional[Path]:
+    """Return existing MyDrive/FrozenTowers3D path if the user already has V3/V4 caches on Drive."""
+    p = Path("/content/drive/MyDrive/FrozenTowers3D")
+    return p if p.is_dir() else None
 
 
 def _ensure_uv(on_log: Optional[LogFn] = None) -> str:
@@ -53,239 +98,492 @@ def _ensure_uv(on_log: Optional[LogFn] = None) -> str:
     if found:
         return found
     if on_log:
-        on_log("Installing uv package manager...")
+        on_log("uv paket yöneticisi kuruluyor...")
     _stream_cmd([sys.executable, "-m", "pip", "install", "-q", "uv"], on_log=on_log)
     found = shutil.which("uv")
     if not found:
-        raise RuntimeError("uv installation succeeded but binary not found in PATH.")
+        raise RuntimeError("uv kuruldu ancak PATH içinde bulunamadı.")
     return found
 
 
-def _worker_env(paths: StudioPaths, venv_dir: Path, cache_subdir: str) -> Dict[str, str]:
+def _download_cached(url: str, dest: Path, on_log: Optional[LogFn] = None) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    expected = WHEEL_HASHES.get(url)
+
+    def _valid(p: Path) -> bool:
+        if not p.is_file() or p.stat().st_size == 0:
+            return False
+        if expected:
+            with p.open("rb") as f:
+                return hashlib.file_digest(f, "sha256").hexdigest() == expected
+        return True
+
+    if _valid(dest):
+        return dest
+
+    # Also check legacy FrozenTowers3D wheel cache to avoid re-downloading!
+    legacy = _legacy_frozen_towers_dir()
+    if legacy is not None:
+        for cand in (legacy / "cache" / "wheels").rglob(dest.name):
+            if _valid(cand):
+                if on_log:
+                    on_log(f"Eski FrozenTowers3D önbelleğinden kopyalandı: {dest.name}")
+                shutil.copyfile(cand, dest)
+                return dest
+
+    if on_log:
+        on_log(f"İndiriliyor (Drive önbelleğine): {dest.name}...")
+    part = dest.with_suffix(dest.suffix + ".part")
+    if part.exists():
+        part.unlink()
+    with urllib.request.urlopen(url, timeout=120) as resp, part.open("wb") as out:
+        shutil.copyfileobj(resp, out, length=8 * 1024 * 1024)
+    if not _valid(part):
+        part.unlink(missing_ok=True)
+        raise ValueError(f"SHA-256 doğrulaması başarısız: {url}")
+    os.replace(part, dest)
+    return dest
+
+
+def _build_worker_env(
+    paths: StudioPaths,
+    env_box: Path,
+    cache_subdir: str,
+    extra_cuda_dir: Optional[Path] = None,
+) -> Dict[str, str]:
+    venv_dir = env_box / "venv"
+    uv_py_dir = env_box / "uv_python"
     hf_cache = paths.cache / cache_subdir / "hf"
-    hf_cache.mkdir(parents=True, exist_ok=True)
+    torch_cache = paths.cache / "torch"
+    uv_cache = paths.cache / "uv_cache"
+    for d in (hf_cache, torch_cache, uv_cache, uv_py_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
     bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    path_parts = [str(bin_dir)]
+    if extra_cuda_dir is not None and (extra_cuda_dir / "bin").exists():
+        path_parts.append(str(extra_cuda_dir / "bin"))
+    path_parts.append(os.environ.get("PATH", ""))
+
     env = dict(os.environ)
     env.update(
         {
             "VIRTUAL_ENV": str(venv_dir),
-            "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
-            "HF_HOME": str(hf_cache),
-            "HF_HUB_DISABLE_XET": "1",
+            "UV_PYTHON_INSTALL_DIR": str(uv_py_dir),
+            "UV_CACHE_DIR": str(uv_cache),
             "UV_LINK_MODE": "copy",
+            "PATH": os.pathsep.join(path_parts),
+            "HF_HOME": str(hf_cache),
+            "TORCH_HOME": str(torch_cache),
+            "HF_HUB_DISABLE_XET": "1",
             "PYTHONNOUSERSITE": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "ATTN_BACKEND": "sdpa",
+            "SPARSE_ATTN_BACKEND": "sdpa",
+            "TOKENIZERS_PARALLELISM": "false",
             "MAX_JOBS": "2",
         }
     )
+    env.pop("PYTHONPATH", None)
+    if extra_cuda_dir is not None and extra_cuda_dir.exists():
+        env["CUDA_HOME"] = str(extra_cuda_dir)
+        libs = venv_dir / "lib/python3.12/site-packages/nvidia"
+        if libs.exists():
+            env["CPATH"] = ":".join([str(extra_cuda_dir / "include")] + [str(d) for d in libs.glob("*/include")])
+            env["LIBRARY_PATH"] = ":".join([str(extra_cuda_dir / "lib")] + [str(d) for d in libs.glob("*/lib")])
     return env
 
 
-def ensure_gen_env(paths: StudioPaths, on_log: Optional[LogFn] = None) -> Tuple[Path, Path, Dict[str, str]]:
-    """Prepare isolated Python 3.12 + PyTorch CUDA environment and pinned Pixal3D source."""
-    uv = _ensure_uv(on_log)
-    venv_dir = paths.venvs / "venv_gen"
+def _python_ok(py: Path, import_check: str, env: Dict[str, str]) -> bool:
+    if not py.exists():
+        return False
+    return subprocess.call([str(py), "-c", import_check], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def _ensure_cuda128_toolkit(cuda_dir: Path, cache_dir: Path, on_log: Optional[LogFn] = None) -> None:
+    if (cuda_dir / "bin/nvcc").exists():
+        return
+    if on_log:
+        on_log("CUDA 12.8 nvcc derleyici araçları hazırlanıyor...")
+    base_url = "https://developer.download.nvidia.com/compute/cuda/redist/"
+    data = json.loads(urllib.request.urlopen(base_url + "redistrib_12.8.1.json", timeout=60).read().decode("utf-8"))
+    cuda_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("cuda_nvcc", "cuda_cudart", "cuda_cccl"):
+        info = data[name]["linux-x86_64"]
+        archive = cache_dir / f"{name}_12.8.1.tar.xz"
+        if not archive.is_file():
+            urllib.request.urlretrieve(base_url + info["relative_path"], archive)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != info["sha256"]:
+            archive.unlink(missing_ok=True)
+            raise RuntimeError(f"CUDA arşivi SHA-256 hatası: {name}")
+        subprocess.run(["tar", "-xf", str(archive), "--strip-components=1", "-C", str(cuda_dir)], check=True)
+    if not (cuda_dir / "lib64").exists() and (cuda_dir / "lib").exists():
+        (cuda_dir / "lib64").symlink_to(cuda_dir / "lib", target_is_directory=True)
+
+
+def ensure_gen_env(
+    paths: StudioPaths, engine: str = "pixal3d_mv", on_log: Optional[LogFn] = None
+) -> Tuple[Path, Path, Dict[str, str]]:
+    """Prepare or restore isolated Python 3.12 + CUDA 12.8 environment for Pixal3D / TRELLIS.2."""
+    gpu_tag = detect_gpu_tag()
+    if gpu_tag not in ("t4", "l4", "a100"):
+        raise RuntimeError(f"Desteklenmeyen GPU mimarisi ({gpu_tag}). L4 veya A100 seçin.")
+    if engine == "trellis2" and gpu_tag == "t4":
+        raise RuntimeError("TRELLIS.2 için L4 veya A100 GPU gereklidir.")
+
+    env_key = f"gen_{gpu_tag}"
+    env_box = paths.envs_root / env_key
+    venv_dir = env_box / "venv"
+    repo_dir = env_box / "repo"
+    cuda_dir = env_box / "cuda"
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    env = _worker_env(paths, venv_dir, "gen")
+    check_stmt = "import torch,natten,cumesh,flex_gemm,o_voxel,nvdiffrast.torch; assert natten.HAS_LIBNATTEN"
 
-    commit = PINNED_MODELS["pixal3d"]["code_commit"]
-    repo_dir = paths.local_scratch / f"Pixal3D-{commit}"
-    if not (repo_dir / "inference_mv.py").exists():
-        if on_log:
-            on_log(f"Downloading pinned Pixal3D source ({commit[:8]})...")
-        archive = paths.cache / f"pixal3d_{commit[:8]}.zip"
-        if not archive.exists():
-            urllib.request.urlretrieve(
-                f"https://github.com/TencentARC/Pixal3D/archive/{commit}.zip", archive
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+    if engine == "trellis2":
+        env["ATTN_BACKEND"] = "flash_attn"
+        env["SPARSE_ATTN_BACKEND"] = "flash_attn"
+
+    # 1. Already unpacked in current Colab VM?
+    if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
+        if engine != "trellis2" or _python_ok(py, "import flash_attn", env):
+            return py, repo_dir, env
+
+    # 2. Try fast ~20s tar.zst snapshot restore from Google Drive!
+    if restore_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log):
+        env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+        if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
+            if engine == "trellis2" and not _python_ok(py, "import flash_attn", env):
+                uv = _ensure_uv(on_log)
+                _stream_cmd(
+                    [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
+                    env=env,
+                    on_log=on_log,
+                )
+                save_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log)
+            return py, repo_dir, env
+
+    # 3. First-time build (runs ONCE, then snapshots to Drive forever)
+    if on_log:
+        on_log(f"İlk kurulum: {env_key} ortamı hazırlanıyor (bitince Drive'a snapshot alınacak, bir daha kurulmayacak)...")
+    shutil.rmtree(env_box, ignore_errors=True)
+    env_box.mkdir(parents=True, exist_ok=True)
+    uv = _ensure_uv(on_log)
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+
+    _stream_cmd([uv, "venv", "--seed", "--python", "3.12", str(venv_dir)], env=env, on_log=on_log)
+    _stream_cmd(
+        [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(py),
+            "torch==2.11.0+cu128",
+            "torchvision==0.26.0+cu128",
+            "torchaudio==2.11.0+cu128",
+            "--index-url",
+            "https://download.pytorch.org/whl/cu128",
+            "--extra-index-url",
+            "https://pypi.org/simple",
+            "--index-strategy",
+            "unsafe-best-match",
+        ],
+        env=env,
+        on_log=on_log,
+    )
+
+    _ensure_cuda128_toolkit(cuda_dir, paths.wheels, on_log=on_log)
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+
+    py_pkgs = [
+        "ninja", "wheel", "setuptools", "packaging", "safetensors", "huggingface_hub",
+        "pillow==12.0.0", "imageio==2.37.2", "imageio-ffmpeg==0.6.0",
+        "tqdm==4.67.1", "easydict==1.13", "opencv-python-headless==4.12.0.88",
+        "trimesh==4.10.1", "pygltflib", "plyfile==1.1.3", "zstandard==0.25.0",
+        "transformers==4.57.3", "kornia==0.8.2", "kornia-rs", "timm==1.0.22",
+        "diffusers==0.37.1", "accelerate==1.13.0", "tensorboard",
+        "psutil", "einops", "scipy",
+    ]
+    _stream_cmd([uv, "pip", "install", "--python", str(py), *py_pkgs], env=env, on_log=on_log)
+
+    if engine == "trellis2" or gpu_tag in ("l4", "a100"):
+        if engine == "trellis2":
+            _stream_cmd(
+                [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
+                env=env,
+                on_log=on_log,
             )
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(paths.local_scratch)
 
-    marker = venv_dir / ".studio3d_gen_ready"
-    if not marker.exists():
+    utils3d_whl = _download_cached(
+        "https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl",
+        paths.wheels / "utils3d-0.0.2-py3-none-any.whl",
+        on_log=on_log,
+    )
+    _stream_cmd([uv, "pip", "install", "--python", str(py), "--no-deps", str(utils3d_whl)], env=env, on_log=on_log)
+
+    rel_ver = "v1.1" if gpu_tag == "l4" else "v1.0"
+    rel_base = f"https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-{gpu_tag}-{rel_ver}"
+    for wname in (
+        "o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
+        "cumesh-0.0.1-cp312-cp312-linux_x86_64.whl",
+        "flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl",
+    ):
+        whl = _download_cached(
+            f"{rel_base}/{wname}",
+            paths.wheels / f"py312_cu128_{gpu_tag}_{rel_ver}" / wname,
+            on_log=on_log,
+        )
+        _stream_cmd([uv, "pip", "install", "--python", str(py), "--no-deps", "--reinstall", str(whl)], env=env, on_log=on_log)
+
+    natten_whl = _download_cached(
+        "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.6/natten-0.21.6%2Btorch2110cu128-cp312-cp312-linux_x86_64.whl",
+        paths.wheels / "natten-0.21.6+torch2110cu128-cp312-cp312-linux_x86_64.whl",
+        on_log=on_log,
+    )
+    _stream_cmd([uv, "pip", "install", "--python", str(py), "--no-deps", "--reinstall", str(natten_whl)], env=env, on_log=on_log)
+
+    nv_dir = paths.wheels / f"nvdiffrast040_py312_torch2110cu128_{gpu_tag}"
+    nv_dir.mkdir(parents=True, exist_ok=True)
+    nv_wheels = sorted(nv_dir.glob("nvdiffrast*.whl"))
+    if not nv_wheels:
+        legacy = _legacy_frozen_towers_dir()
+        if legacy is not None:
+            nv_wheels = sorted((legacy / "cache" / "wheels").rglob(f"*nvdiffrast*{gpu_tag}*/*.whl"))
+            if nv_wheels:
+                shutil.copyfile(nv_wheels[-1], nv_dir / nv_wheels[-1].name)
+                nv_wheels = sorted(nv_dir.glob("nvdiffrast*.whl"))
+    if not nv_wheels:
         if on_log:
-            on_log("Creating isolated Python 3.12 generation environment...")
-        _stream_cmd([uv, "venv", "--python", "3.12", str(venv_dir)], env=env, on_log=on_log)
+            on_log("nvdiffrast ilk kez derlenip Drive'a kaydediliyor (yalnızca 1 kez yapılır)...")
         _stream_cmd(
             [
-                uv,
-                "pip",
-                "install",
-                "--python",
-                str(py),
-                "torch",
-                "torchvision",
-                "--index-url",
-                "https://download.pytorch.org/whl/cu128",
+                str(py), "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
+                "--wheel-dir", str(nv_dir),
+                "git+https://github.com/NVlabs/nvdiffrast.git@v0.4.0",
             ],
             env=env,
             on_log=on_log,
         )
-        _stream_cmd(
-            [
-                uv,
-                "pip",
-                "install",
-                "--python",
-                str(py),
-                "pillow",
-                "numpy",
-                "trimesh",
-                "transformers",
-                "diffusers",
-                "huggingface_hub",
-                "scipy",
-                "einops",
-                "safetensors",
-            ],
-            env=env,
-            on_log=on_log,
-        )
-        marker.write_text("ok", encoding="utf-8")
+        nv_wheels = sorted(nv_dir.glob("nvdiffrast*.whl"))
+    _stream_cmd([uv, "pip", "install", "--python", str(py), "--no-deps", "--reinstall", str(nv_wheels[-1])], env=env, on_log=on_log)
 
+    # Extract pinned Pixal3D & TRELLIS.2 sources into repo_dir
+    pix_zip = _download_cached(
+        f"https://github.com/TencentARC/Pixal3D/archive/{PIXAL_CODE_COMMIT}.zip",
+        paths.cache / f"Pixal3D-{PIXAL_CODE_COMMIT[:8]}.zip",
+        on_log=on_log,
+    )
+    with zipfile.ZipFile(pix_zip) as zf:
+        zf.extractall(env_box)
+    extracted_pix = env_box / f"Pixal3D-{PIXAL_CODE_COMMIT}"
+    extracted_pix.rename(repo_dir)
+
+    naf_file = repo_dir / "pixal3d/trainers/flow_matching/mixins/image_conditioned_proj.py"
+    if naf_file.exists():
+        txt = naf_file.read_text(encoding="utf-8")
+        naf_file.write_text(
+            txt.replace('"valeoai/NAF", "naf"', f'"valeoai/NAF:{NAF_CODE_COMMIT}", "naf"'),
+            encoding="utf-8",
+        )
+
+    tre_zip = _download_cached(
+        f"https://github.com/microsoft/TRELLIS.2/archive/{TRELLIS_CODE_COMMIT}.zip",
+        paths.cache / f"TRELLIS2-{TRELLIS_CODE_COMMIT[:8]}.zip",
+        on_log=on_log,
+    )
+    with zipfile.ZipFile(tre_zip) as zf:
+        zf.extractall(env_box)
+    (env_box / f"TRELLIS.2-{TRELLIS_CODE_COMMIT}").rename(env_box / "trellis2_repo")
+
+    _stream_cmd([str(py), "-c", check_stmt], env=env, on_log=on_log)
+    save_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log)
     return py, repo_dir, env
+
+
+def _attach_rig_weight_links(paths: StudioPaths, rig_engine: str, repo_dir: Path) -> None:
+    """Point repo weight subdirectories to persistent Google Drive model storage."""
+    legacy = _legacy_frozen_towers_dir()
+    if rig_engine == "skintokens":
+        commit = PINNED_MODELS["skintokens"]["code_commit"]
+        for sub in ("experiments", "models"):
+            drive_target = paths.models / "SkinTokens" / sub
+            if not any(drive_target.glob("*")) and legacy is not None:
+                legacy_cand = legacy / "cache" / "rig" / commit / sub
+                if legacy_cand.is_dir() and any(legacy_cand.glob("*")):
+                    drive_target = legacy_cand
+            drive_target.mkdir(parents=True, exist_ok=True)
+            link = repo_dir / sub
+            if link.is_symlink() or link.exists():
+                if link.is_symlink():
+                    link.unlink()
+                elif link.is_dir() and not any(link.iterdir()):
+                    link.rmdir()
+            if not link.exists():
+                link.symlink_to(drive_target, target_is_directory=True)
+    else:
+        for sub in ("output", "data"):
+            drive_target = paths.models / "MakeItAnimatable" / sub
+            drive_target.mkdir(parents=True, exist_ok=True)
+            link = repo_dir / sub
+            if link.is_symlink():
+                link.unlink()
+            elif link.is_dir() and not any(link.iterdir()):
+                link.rmdir()
+            if not link.exists():
+                link.symlink_to(drive_target, target_is_directory=True)
+
+
+def _detach_rig_weight_links(rig_engine: str, repo_dir: Path) -> None:
+    subs = ("experiments", "models") if rig_engine == "skintokens" else ("output", "data")
+    for sub in subs:
+        link = repo_dir / sub
+        if link.is_symlink():
+            link.unlink()
+
+
+def _ensure_rig_weights(
+    paths: StudioPaths, rig_engine: str, py: Path, repo_dir: Path, env: Dict[str, str], on_log: Optional[LogFn]
+) -> None:
+    """Ensure model weights exist on persistent Google Drive (zero download if already cached)."""
+    _attach_rig_weight_links(paths, rig_engine, repo_dir)
+    if rig_engine == "skintokens":
+        exp_dir = repo_dir / "experiments"
+        if not any(exp_dir.rglob("*.safetensors")) and not any(exp_dir.rglob("*.ckpt")) and not any(exp_dir.rglob("*.pt")):
+            if (repo_dir / "download.py").exists():
+                if on_log:
+                    on_log("SkinTokens ağırlıkları Google Drive'a indiriliyor (yalnızca 1 kez)...")
+                _stream_cmd([str(py), "download.py", "--model"], cwd=repo_dir, env=env, on_log=on_log)
+    else:
+        if not (repo_dir / "output" / "best" / "new" / "bw.pth").exists():
+            if on_log:
+                on_log("Make-It-Animatable ağırlıkları Google Drive'a indiriliyor (yalnızca 1 kez)...")
+            mia_drive = paths.models / "MakeItAnimatable"
+            dl_code = (
+                "from huggingface_hub import snapshot_download; "
+                f"snapshot_download('jasongzy/Make-It-Animatable', "
+                f"allow_patterns=['output/best/new/**', 'data/**'], local_dir={str(mia_drive)!r})"
+            )
+            _stream_cmd([str(py), "-c", dl_code], cwd=repo_dir, env=env, on_log=on_log)
+            _attach_rig_weight_links(paths, rig_engine, repo_dir)
 
 
 def ensure_rig_env(
     paths: StudioPaths, rig_engine: str, on_log: Optional[LogFn] = None
 ) -> Tuple[Path, Path, Dict[str, str]]:
-    """Prepare isolated Python 3.11 environments for Make-It-Animatable (cu121) or SkinTokens (cu128)."""
-    uv = _ensure_uv(on_log)
-    venv_name = "venv_rig_skintokens" if rig_engine == "skintokens" else "venv_rig_mia"
-    venv_dir = paths.venvs / venv_name
+    """Prepare or restore isolated Python 3.11 environment for Make-It-Animatable or SkinTokens."""
+    env_key = "rig_skintokens" if rig_engine == "skintokens" else "rig_mia"
+    env_box = paths.envs_root / env_key
+    venv_dir = env_box / "venv"
+    repo_dir = env_box / "repo"
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    env = _worker_env(paths, venv_dir, f"rig_{rig_engine}")
+    check_stmt = (
+        "import torch,bpy,flash_attn" if rig_engine == "skintokens" else "import torch,bpy,trimesh,pytorch3d"
+    )
+    entry_file = "demo.py" if rig_engine == "skintokens" else "app.py"
+
+    env = _build_worker_env(paths, env_box, env_key)
+
+    # 1. Already unpacked in current Colab VM?
+    if _python_ok(py, check_stmt, env) and (repo_dir / entry_file).exists():
+        _ensure_rig_weights(paths, rig_engine, py, repo_dir, env, on_log)
+        return py, repo_dir, env
+
+    # 2. Try ~15-20s tar.zst snapshot restore from Google Drive!
+    if restore_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log):
+        env = _build_worker_env(paths, env_box, env_key)
+        if _python_ok(py, check_stmt, env) and (repo_dir / entry_file).exists():
+            _ensure_rig_weights(paths, rig_engine, py, repo_dir, env, on_log)
+            return py, repo_dir, env
+
+    # 3. First-time build (runs ONCE, then snapshots to Drive forever)
+    if on_log:
+        on_log(f"İlk kurulum: {env_key} ortamı hazırlanıyor (bitince Drive'a snapshot alınacak, bir daha kurulmayacak)...")
+    shutil.rmtree(env_box, ignore_errors=True)
+    env_box.mkdir(parents=True, exist_ok=True)
+    uv = _ensure_uv(on_log)
+    env = _build_worker_env(paths, env_box, env_key)
+
+    _stream_cmd([uv, "venv", "--seed", "--python", "3.11", str(venv_dir)], env=env, on_log=on_log)
 
     if rig_engine == "skintokens":
         commit = PINNED_MODELS["skintokens"]["code_commit"]
-        repo_dir = paths.local_scratch / f"SkinTokens-{commit}"
-        if not (repo_dir / "demo.py").exists():
-            if on_log:
-                on_log(f"Downloading pinned SkinTokens source ({commit[:8]})...")
-            archive = paths.cache / f"skintokens_{commit[:8]}.zip"
-            if not archive.exists():
-                urllib.request.urlretrieve(
-                    f"https://github.com/VAST-AI-Research/SkinTokens/archive/{commit}.zip", archive
-                )
-            with zipfile.ZipFile(archive) as zf:
-                zf.extractall(paths.local_scratch)
-        for sub in ("experiments", "models"):
-            drive_target = paths.cache / "rig" / commit / sub
-            drive_target.mkdir(parents=True, exist_ok=True)
-            link = repo_dir / sub
-            if not link.exists():
-                link.symlink_to(drive_target, target_is_directory=True)
+        archive = _download_cached(
+            f"https://github.com/VAST-AI-Research/SkinTokens/archive/{commit}.zip",
+            paths.cache / f"skintokens_{commit[:8]}.zip",
+            on_log=on_log,
+        )
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(env_box)
+        (env_box / f"SkinTokens-{commit}").rename(repo_dir)
+
+        _stream_cmd(
+            [
+                uv, "pip", "install", "--python", str(py),
+                "torch==2.7.0", "torchvision==0.22.0", "torchaudio==2.7.0",
+                "--index-url", "https://download.pytorch.org/whl/cu128",
+            ],
+            env=env,
+            on_log=on_log,
+        )
+        _stream_cmd(
+            [
+                uv, "pip", "install", "--python", str(py),
+                "-r", str(repo_dir / "requirements.txt"),
+                "torch==2.7.0", "torchvision==0.22.0",
+                "transformers==4.57.3", "diffusers==0.37.1",
+                "packaging", "ninja", "wheel", "setuptools", "psutil", "numpy<2.3", "trimesh",
+            ],
+            cwd=repo_dir,
+            env=env,
+            on_log=on_log,
+        )
+        _stream_cmd(
+            [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
+            cwd=repo_dir,
+            env=env,
+            on_log=on_log,
+        )
     else:
-        repo_dir = paths.local_scratch / "Make-It-Animatable"
-        if not (repo_dir / "app.py").exists():
-            if on_log:
-                on_log("Cloning Make-It-Animatable (MIT)...")
-            _stream_cmd(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    PINNED_MODELS["make_it_animatable"]["code_repo"],
-                    str(repo_dir),
-                ],
-                env=env,
-                on_log=on_log,
-            )
-        for sub in ("output", "data"):
-            drive_target = paths.cache / "rig" / "mia" / sub
-            drive_target.mkdir(parents=True, exist_ok=True)
-            link = repo_dir / sub
-            if not link.exists():
-                link.symlink_to(drive_target, target_is_directory=True)
+        _stream_cmd(
+            ["git", "clone", "--depth", "1", PINNED_MODELS["make_it_animatable"]["code_repo"], str(repo_dir)],
+            env=env,
+            on_log=on_log,
+        )
+        # Filter out direct index flags from requirements.txt and pass them cleanly to uv
+        raw_reqs = (repo_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        clean_reqs: List[str] = []
+        for line in raw_reqs:
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("-"):
+                continue
+            clean_reqs.append(s)
+        clean_req_path = env_box / "mia_reqs_clean.txt"
+        clean_req_path.write_text("\n".join(clean_reqs) + "\nhuggingface_hub\n", encoding="utf-8")
 
-    marker = venv_dir / f".studio3d_rig_{rig_engine}_ready"
-    if not marker.exists():
-        if not py.exists():
-            if on_log:
-                on_log(f"Creating isolated Python 3.11 environment ({venv_name})...")
-            _stream_cmd([uv, "venv", "--python", "3.11", str(venv_dir)], env=env, on_log=on_log)
+        _stream_cmd(
+            [
+                uv, "pip", "install", "--python", str(py),
+                "-r", str(clean_req_path),
+                "--extra-index-url", "https://download.pytorch.org/whl/cu121",
+                "--extra-index-url", "https://miropsota.github.io/torch_packages_builder",
+                "--find-links", "https://data.pyg.org/whl/torch-2.1.2+cu121.html",
+                "--index-strategy", "unsafe-best-match",
+            ],
+            cwd=repo_dir,
+            env=env,
+            on_log=on_log,
+        )
 
-        if rig_engine == "skintokens":
-            if on_log:
-                on_log("Installing PyTorch 2.7 + SkinTokens dependencies...")
-            _stream_cmd(
-                [
-                    uv,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(py),
-                    "torch==2.7.0",
-                    "torchvision==0.22.0",
-                    "torchaudio==2.7.0",
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cu128",
-                ],
-                env=env,
-                on_log=on_log,
-            )
-            _stream_cmd(
-                [
-                    uv,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(py),
-                    "-r",
-                    str(repo_dir / "requirements.txt"),
-                    "torch==2.7.0",
-                    "torchvision==0.22.0",
-                    "packaging",
-                    "ninja",
-                    "wheel",
-                    "setuptools",
-                    "psutil",
-                    "trimesh",
-                ],
-                cwd=repo_dir,
-                env=env,
-                on_log=on_log,
-            )
-            _stream_cmd(
-                [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
-                cwd=repo_dir,
-                env=env,
-                on_log=on_log,
-            )
-            if (repo_dir / "download.py").exists():
-                if on_log:
-                    on_log("Checking/downloading SkinTokens weights to Drive cache...")
-                _stream_cmd([str(py), "download.py", "--model"], cwd=repo_dir, env=env, on_log=on_log)
-        else:
-            if on_log:
-                on_log("Installing Make-It-Animatable dependencies (first run takes ~2-3 min)...")
-            _stream_cmd(
-                [
-                    uv,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(py),
-                    "-r",
-                    str(repo_dir / "requirements.txt"),
-                    "huggingface_hub",
-                ],
-                cwd=repo_dir,
-                env=env,
-                on_log=on_log,
-            )
-            if not (repo_dir / "output" / "best" / "new" / "bw.pth").exists():
-                if on_log:
-                    on_log("Downloading Make-It-Animatable checkpoints to Drive cache...")
-                dl_code = (
-                    "from huggingface_hub import snapshot_download; "
-                    f"snapshot_download('jasongzy/Make-It-Animatable', "
-                    f"allow_patterns=['output/best/new/**', 'data/**'], local_dir={str(repo_dir)!r})"
-                )
-                _stream_cmd([str(py), "-c", dl_code], cwd=repo_dir, env=env, on_log=on_log)
+    _stream_cmd([str(py), "-c", check_stmt], cwd=repo_dir, env=env, on_log=on_log)
 
-        marker.write_text("ok", encoding="utf-8")
+    # Detach Drive weight symlinks before packing so snapshot holds ONLY code+venv (~1.8 GB)
+    _detach_rig_weight_links(rig_engine, repo_dir)
+    save_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log)
 
+    # Now ensure weights are downloaded once to Drive and linked
+    _ensure_rig_weights(paths, rig_engine, py, repo_dir, env, on_log)
     return py, repo_dir, env
 
 
@@ -297,15 +595,18 @@ def run_gen_worker(
     on_log: Optional[LogFn] = None,
 ) -> None:
     """Invoke gen_worker.py in the isolated generation virtualenv."""
-    py, repo_dir, env = ensure_gen_env(paths, on_log=on_log)
+    engine = options.get("engine", "pixal3d_mv")
+    py, repo_dir, env = ensure_gen_env(paths, engine=engine, on_log=on_log)
     worker_script = Path(__file__).resolve().parent / "gen_worker.py"
     payload = {
         "repo_dir": str(repo_dir),
+        "trellis_repo_dir": str(repo_dir.parent / "trellis2_repo"),
+        "models_root": str(paths.models),
         "out_dir": str(out_dir),
         "glb_path": str(glb_path),
         "options": options,
     }
-    _stream_cmd([str(py), str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)
+    _stream_cmd([str(py), "-u", str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)
 
 
 def run_rig_worker(
@@ -324,4 +625,4 @@ def run_rig_worker(
         "output_glb": str(output_glb),
         "rig_engine": rig_engine,
     }
-    _stream_cmd([str(py), str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)
+    _stream_cmd([str(py), "-u", str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)

@@ -1,18 +1,25 @@
 """Isolated GPU worker for Pixal3D / Pixal3D MV / TRELLIS.2 3D generation.
 
-Executed as a standalone subprocess inside venv_gen so VRAM is cleanly reclaimed on exit.
+Caches only required weights selectively onto persistent Google Drive (and reuses
+MyDrive/FrozenTowers3D/models if already downloaded from earlier V3/V4 notebooks!).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
 import numpy as np
 from PIL import Image
+
+PIXAL_MODEL_REVISION = "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f"
+TRELLIS_MODEL_REVISION = "af44b45f2e35a493886929c6d786e563ec68364d"
+DINO_MODEL_REVISION = "3c276edd87d6f6e569ff0c4400e086807d0f3881"
+BIREFNET_MODEL_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
 
 
 def build_camera_transforms(view_names: List[str], fov_deg: float, angles: Dict[str, int]) -> Dict[str, Any]:
@@ -32,28 +39,113 @@ def build_camera_transforms(view_names: List[str], fov_deg: float, angles: Dict[
     return {"frames": frames, "camera_angle_x": angle_rad, "mesh_scale": 1.0}
 
 
+def _resolve_shared_model_dir(models_root: Path, name: str, legacy_name: str | None = None) -> Path:
+    """Reuse existing weights from MyDrive/FrozenTowers3D/models if already downloaded."""
+    legacy_root = Path("/content/drive/MyDrive/FrozenTowers3D/models")
+    cand = legacy_root / (legacy_name or name)
+    if cand.is_dir() and any(cand.glob("*.safetensors")):
+        print(f"[gen_worker] Mevcut Drive ağırlıkları kullanılıyor: {cand}", flush=True)
+        return cand
+    target = models_root / name
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None) -> Path:
+    """Download only the needed .safetensors into Drive once (skips ~22 GB unused files)."""
+    from huggingface_hub import hf_hub_download, snapshot_download  # type: ignore
+
+    is_tre = engine == "trellis2"
+    is_mv = engine == "pixal3d_mv"
+    repo_id = "microsoft/TRELLIS.2-4B" if is_tre else "TencentARC/Pixal3D"
+    rev = TRELLIS_MODEL_REVISION if is_tre else PIXAL_MODEL_REVISION
+    folder_name = "TRELLIS.2" if is_tre else ("Pixal3D-mv" if is_mv else "Pixal3D-single")
+    legacy_name = "TRELLIS.2" if is_tre else "Pixal3D-single"
+
+    model_dir = _resolve_shared_model_dir(models_root, folder_name, legacy_name=legacy_name)
+    dino_dir = _resolve_shared_model_dir(models_root, "DINOv3")
+    birefnet_dir = _resolve_shared_model_dir(models_root, "BiRefNet")
+
+    config_name = "pipeline_mv.json" if is_mv else "pipeline.json"
+    cfg_file = hf_hub_download(repo_id, config_name, revision=rev)
+    cfg = json.loads(Path(cfg_file).read_text(encoding="utf-8"))
+
+    weights: List[str] = []
+    for key, stem in cfg["args"]["models"].items():
+        if stem.startswith("microsoft/TRELLIS-image-large/"):
+            sub_stem = stem.split("/", 2)[2]
+            if not (model_dir / f"{sub_stem}.safetensors").exists():
+                snapshot_download(
+                    repo_id="microsoft/TRELLIS-image-large",
+                    revision="main",
+                    local_dir=str(model_dir),
+                    allow_patterns=[f"{sub_stem}.json", f"{sub_stem}.safetensors"],
+                    max_workers=3,
+                )
+            cfg["args"]["models"][key] = sub_stem
+        else:
+            if not (model_dir / f"{stem}.safetensors").exists():
+                weights.extend([f"{stem}.json", f"{stem}.safetensors"])
+
+    if weights:
+        print(f"[gen_worker] Eksik {engine} ağırlıkları Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
+        snapshot_download(
+            repo_id=repo_id,
+            revision=rev,
+            local_dir=str(model_dir),
+            allow_patterns=weights + ["LICENSE", "NOTICE"],
+            max_workers=3,
+        )
+
+    if not any(dino_dir.glob("*.safetensors")):
+        print("[gen_worker] DINOv3 Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
+        snapshot_download("camenduru/dinov3-vitl16-pretrain-lvd1689m", revision=DINO_MODEL_REVISION, local_dir=str(dino_dir), max_workers=3)
+
+    if not any(birefnet_dir.glob("*.safetensors")):
+        print("[gen_worker] BiRefNet (MIT) Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
+        snapshot_download("ZhengPeng7/BiRefNet", revision=BIREFNET_MODEL_REVISION, local_dir=str(birefnet_dir), max_workers=3)
+
+    cfg["args"]["rembg_model"]["args"]["model_name"] = str(birefnet_dir)
+    if is_tre:
+        cfg["args"]["image_cond_model"]["args"]["model_name"] = str(dino_dir)
+    elif api_mod is not None and hasattr(api_mod, "IMAGE_COND_CONFIGS"):
+        for cond in api_mod.IMAGE_COND_CONFIGS.values():
+            cond["model_name"] = str(dino_dir)
+
+    (model_dir / config_name).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return model_dir
+
+
 def main() -> None:
     payload = json.loads(sys.argv[1])
     repo_dir = Path(payload["repo_dir"])
+    trellis_repo_dir = Path(payload.get("trellis_repo_dir", repo_dir))
+    models_root = Path(payload["models_root"])
     out_dir = Path(payload["out_dir"])
     glb_path = Path(payload["glb_path"])
     opt = payload["options"]
+    engine = opt["engine"]
 
-    sys.path.insert(0, str(repo_dir))
     import torch  # type: ignore
 
-    engine = opt["engine"]
-    print(f"[gen_worker] Loading {engine} on {torch.cuda.get_device_name(0)}...", flush=True)
+    print(f"[gen_worker] Motor={engine} | GPU={torch.cuda.get_device_name(0)}", flush=True)
 
-    # Import Pixal3D / TRELLIS.2 pipeline from pinned repo
     if engine in ("pixal3d_mv", "pixal3d"):
-        from pixal3d.pipelines import Pixal3DImageTo3DPipeline  # type: ignore
-        import inference_mv as api  # type: ignore
-
-        pipe = Pixal3DImageTo3DPipeline.from_pretrained("TencentARC/Pixal3D")
-        pipe.cuda()
+        sys.path.insert(0, str(repo_dir))
+        os.chdir(str(repo_dir))
+        import o_voxel  # type: ignore
 
         view_names = [k for k in ("front", "right", "back", "left") if (out_dir / f"{k}.png").exists()]
+        use_mv = engine == "pixal3d_mv" and len(view_names) >= 2
+        if use_mv:
+            import inference_mv as api  # type: ignore
+        else:
+            import inference as api  # type: ignore
+            engine = "pixal3d"
+
+        model_dir = prepare_weights_on_drive(models_root, engine, api_mod=api)
+        pipe = api.init_pipeline(str(model_dir), low_vram=True)
+
         kwargs = {
             "seed": int(opt["seed"]),
             "return_latent": True,
@@ -61,7 +153,7 @@ def main() -> None:
             "max_num_tokens": int(opt["tokens"]),
         }
 
-        if engine == "pixal3d_mv" and len(view_names) >= 2:
+        if use_mv:
             meta = build_camera_transforms(view_names, float(opt["fov"]), opt.get("mv_angles", {}))
             (out_dir / "transforms.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
             views = api.load_views(str(out_dir), rembg=api.make_rembg(pipe))
@@ -82,8 +174,6 @@ def main() -> None:
 
         mesh = meshes[0]
         actual_res = int(latent[-1])
-        import o_voxel  # type: ignore
-
         glb = o_voxel.postprocess.to_glb(
             vertices=mesh.vertices,
             faces=mesh.faces,
@@ -99,28 +189,50 @@ def main() -> None:
             remesh_project=0.0,
             use_tqdm=False,
         )
+        # Official Pixal3D -> Three.js/glTF coordinate rotation
+        rotation = np.array(
+            [[-1, 0, 0, 0], [0, 0, -1, 0], [0, -1, 0, 0], [0, 0, 0, 1]],
+            dtype=np.float64,
+        )
+        glb.apply_transform(rotation)
+
     elif engine == "trellis2":
+        sys.path.insert(0, str(trellis_repo_dir))
+        os.chdir(str(trellis_repo_dir))
         from trellis2.pipelines import Trellis2ImageTo3DPipeline  # type: ignore
         import o_voxel  # type: ignore
 
-        pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
-        pipe.cuda()
+        model_dir = prepare_weights_on_drive(models_root, "trellis2")
+        pipe = Trellis2ImageTo3DPipeline.from_pretrained(str(model_dir))
+        pipe.low_vram = True
+        pipe.to(torch.device("cuda"))
         front_img = Image.open(out_dir / "front.png").convert("RGBA")
-        mesh = pipe.run(front_img, seed=int(opt["seed"]))[0]
+        meshes, latent = pipe.run(
+            front_img,
+            seed=int(opt["seed"]),
+            return_latent=True,
+            pipeline_type=f"{int(opt['res'])}_cascade",
+            max_num_tokens=int(opt["tokens"]),
+        )
+        mesh = meshes[0]
+        actual_res = int(latent[-1])
         glb = o_voxel.postprocess.to_glb(
             vertices=mesh.vertices,
             faces=mesh.faces,
             attr_volume=mesh.attrs,
             coords=mesh.coords,
             attr_layout=pipe.pbr_attr_layout,
-            grid_size=int(opt["res"]),
+            grid_size=actual_res,
+            aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
             decimation_target=int(opt["faces"]),
             texture_size=int(opt["tex"]),
             remesh=True,
+            remesh_band=1,
+            remesh_project=0.0,
             use_tqdm=False,
         )
     else:
-        raise ValueError(f"Unsupported engine: {engine}")
+        raise ValueError(f"Desteklenmeyen motor: {engine}")
 
     if opt.get("matte") and hasattr(glb, "visual") and hasattr(glb.visual, "material"):
         mat = glb.visual.material
@@ -137,7 +249,7 @@ def main() -> None:
         glb.apply_translation([-(b[0][0] + b[1][0]) * 0.5, -b[0][1], -(b[0][2] + b[1][2]) * 0.5])
 
     glb.export(str(glb_path))
-    print(f"[gen_worker] Exported {glb_path.name}", flush=True)
+    print(f"[gen_worker] GLB kaydedildi: {glb_path.name} ({len(glb.faces)} üçgen)", flush=True)
 
 
 if __name__ == "__main__":

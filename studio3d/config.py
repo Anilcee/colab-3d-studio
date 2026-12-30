@@ -73,8 +73,11 @@ class StudioPaths:
     outputs: Path = field(init=False)
     models: Path = field(init=False)
     cache: Path = field(init=False)
+    snapshots: Path = field(init=False)
+    wheels: Path = field(init=False)
     jobs_cache: Path = field(init=False)
     venvs: Path = field(init=False)
+    envs_root: Path = field(init=False)
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
@@ -83,8 +86,11 @@ class StudioPaths:
         self.outputs = self.root / "outputs"
         self.models = self.root / "models"
         self.cache = self.root / "cache"
+        self.snapshots = self.root / "snapshots"
+        self.wheels = self.cache / "wheels"
         self.jobs_cache = self.local_scratch / "jobs_cache"
         self.venvs = self.local_scratch / "venvs"
+        self.envs_root = self.local_scratch / "envs"
 
     def ensure_dirs(self) -> None:
         for d in (
@@ -93,9 +99,12 @@ class StudioPaths:
             self.outputs,
             self.models,
             self.cache,
+            self.snapshots,
+            self.wheels,
             self.local_scratch,
             self.jobs_cache,
             self.venvs,
+            self.envs_root,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
