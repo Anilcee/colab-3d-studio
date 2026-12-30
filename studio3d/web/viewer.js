@@ -153,6 +153,23 @@ export class StudioViewer {
     this.camera.position.set(center.x, center.y + maxDim * 0.12, center.z + maxDim * 2.1);
     this.controls.update();
 
+    if (typeof root.updateMatrixWorld === 'function') root.updateMatrixWorld(true);
+    for (const [bone, pose] of this.restPose.entries()) {
+      const wq = new THREE.Quaternion();
+      if (typeof bone.getWorldQuaternion === 'function') bone.getWorldQuaternion(wq);
+      pose.worldQuat = wq;
+      const pwq = new THREE.Quaternion();
+      if (bone.parent && typeof bone.parent.getWorldQuaternion === 'function') {
+        bone.parent.getWorldQuaternion(pwq);
+      }
+      pose.parentWorldQuatInv = pwq.clone().invert();
+      const ws = new THREE.Vector3(1, 1, 1);
+      if (bone.parent && typeof bone.parent.getWorldScale === 'function') {
+        bone.parent.getWorldScale(ws);
+      }
+      pose.parentScaleY = Math.max(Math.abs(ws.y), 1e-4);
+    }
+
     let boneCount = Object.keys(this.bones).length;
     this.rigMap = boneCount > 0 ? this._buildRigMap(root) : {};
     if (skinnedMesh || boneCount > 0) {
@@ -326,57 +343,76 @@ export class StudioViewer {
 
     const { hips, spine, head, lArm, rArm, lFore, rFore, lUpLeg, rUpLeg, lLeg, rLeg } = this.rigMap || {};
 
-    const rot = (bone, x, y, z) => {
+    // Rotate any bone around canonical WORLD axes (X=pitch, Y=yaw, Z=roll) regardless of local bone roll
+    const rotWorld = (bone, rx, ry, rz) => {
       if (!bone) return;
-      bone.rotation.x += x;
-      bone.rotation.y += y;
-      bone.rotation.z += z;
+      const pose = this.restPose.get(bone);
+      if (!pose || !pose.worldQuat) return;
+      const delta = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz, 'XYZ'));
+      const wInv = pose.worldQuat.clone().invert();
+      const localDelta = wInv.multiply(delta).multiply(pose.worldQuat);
+      bone.quaternion.copy(pose.quat).multiply(localDelta);
     };
 
+    // Translate bone vertically along WORLD +Y regardless of root orientation/scale
+    const bobWorldY = (bone, dy) => {
+      if (!bone) return;
+      const pose = this.restPose.get(bone);
+      if (!pose || !pose.parentWorldQuatInv) return;
+      const delta = new THREE.Vector3(0, dy / pose.parentScaleY, 0).applyQuaternion(pose.parentWorldQuatInv);
+      bone.position.copy(pose.pos).add(delta);
+    };
+
+    // World-space conventions (character facing +Z, +Y up, +X viewer-right, -X viewer-left):
+    // - Hanging limb along -Y: rx < 0 swings FORWARD (+Z), rx > 0 swings BACKWARD (-Z)
+    // - Knee bend backward: rx > 0 | Elbow bend forward: rx < 0
+    // - Raise +X arm UP: rz > 0 | Raise -X arm UP: rz < 0
     if (this.activeAnim === 'idle') {
-      if (hips) hips.position.y += Math.sin(t * 2.2) * 0.015;
-      rot(spine, Math.sin(t * 2.2) * 0.03, 0, 0);
-      rot(head, 0, Math.sin(t * 1.1) * 0.12, 0);
-      rot(lArm, 0, 0, Math.sin(t * 2.2) * 0.05);
-      rot(rArm, 0, 0, -Math.sin(t * 2.2) * 0.05);
+      bobWorldY(hips, Math.sin(t * 2.2) * 0.015);
+      rotWorld(spine, Math.sin(t * 2.2) * 0.03, 0, 0);
+      rotWorld(head, 0, Math.sin(t * 1.1) * 0.14, 0);
+      rotWorld(lArm, 0, 0, -Math.sin(t * 2.2) * 0.05);
+      rotWorld(rArm, 0, 0, Math.sin(t * 2.2) * 0.05);
     } else if (this.activeAnim === 'walk') {
       const s = Math.sin(t * 5.0);
       const c = Math.cos(t * 5.0);
-      if (hips) hips.position.y += Math.abs(c) * 0.035;
-      rot(spine, 0.06, s * 0.08, 0);
-      rot(lUpLeg, s * 0.45, 0, 0);
-      rot(rUpLeg, -s * 0.45, 0, 0);
-      rot(lLeg, Math.max(0, -c) * 0.55, 0, 0);
-      rot(rLeg, Math.max(0, c) * 0.55, 0, 0);
-      rot(lArm, -s * 0.35, 0, 0);
-      rot(rArm, s * 0.35, 0, 0);
+      bobWorldY(hips, Math.abs(c) * 0.03);
+      rotWorld(spine, 0.05, s * 0.08, 0);
+      rotWorld(lUpLeg, -s * 0.42, 0, 0);
+      rotWorld(rUpLeg, s * 0.42, 0, 0);
+      rotWorld(lLeg, Math.max(0, c) * 0.55, 0, 0);
+      rotWorld(rLeg, Math.max(0, -c) * 0.55, 0, 0);
+      rotWorld(lArm, s * 0.35, 0, 0);
+      rotWorld(rArm, -s * 0.35, 0, 0);
+      rotWorld(lFore, -0.2, 0, 0);
+      rotWorld(rFore, -0.2, 0, 0);
     } else if (this.activeAnim === 'run') {
-      const s = Math.sin(t * 9.0);
-      const c = Math.cos(t * 9.0);
-      if (hips) hips.position.y += Math.abs(c) * 0.07;
-      rot(spine, 0.2, s * 0.12, 0);
-      rot(lUpLeg, s * 0.75, 0, 0);
-      rot(rUpLeg, -s * 0.75, 0, 0);
-      rot(lLeg, Math.max(0, -c) * 0.95, 0, 0);
-      rot(rLeg, Math.max(0, c) * 0.95, 0, 0);
-      rot(lArm, -s * 0.7, 0, 0);
-      rot(rArm, s * 0.7, 0, 0);
-      rot(lFore, -0.65, 0, 0);
-      rot(rFore, -0.65, 0, 0);
+      const s = Math.sin(t * 8.5);
+      const c = Math.cos(t * 8.5);
+      bobWorldY(hips, Math.abs(c) * 0.06);
+      rotWorld(spine, 0.16, s * 0.12, 0);
+      rotWorld(lUpLeg, -s * 0.72, 0, 0);
+      rotWorld(rUpLeg, s * 0.72, 0, 0);
+      rotWorld(lLeg, Math.max(0, c) * 0.95, 0, 0);
+      rotWorld(rLeg, Math.max(0, -c) * 0.95, 0, 0);
+      rotWorld(lArm, s * 0.65, 0, 0);
+      rotWorld(rArm, -s * 0.65, 0, 0);
+      rotWorld(lFore, -0.65, 0, 0);
+      rotWorld(rFore, -0.65, 0, 0);
     } else if (this.activeAnim === 'jump') {
       const p = (t * 2.2) % (Math.PI * 2);
       const arc = Math.max(0, Math.sin(p));
-      if (hips) hips.position.y += arc * 0.42;
-      rot(lArm, 0, 0, -arc * 0.9);
-      rot(rArm, 0, 0, arc * 0.9);
-      rot(lUpLeg, -arc * 0.45, 0, 0);
-      rot(rUpLeg, -arc * 0.45, 0, 0);
-      rot(lLeg, arc * 0.7, 0, 0);
-      rot(rLeg, arc * 0.7, 0, 0);
+      bobWorldY(hips, arc * 0.35);
+      rotWorld(lArm, -arc * 0.3, 0, -arc * 1.1);
+      rotWorld(rArm, -arc * 0.3, 0, arc * 1.1);
+      rotWorld(lUpLeg, -arc * 0.45, 0, 0);
+      rotWorld(rUpLeg, -arc * 0.45, 0, 0);
+      rotWorld(lLeg, arc * 0.75, 0, 0);
+      rotWorld(rLeg, arc * 0.75, 0, 0);
     } else if (this.activeAnim === 'wave') {
-      rot(rArm, 0, 0, 1.85);
-      rot(rFore, 0, 0, Math.sin(t * 7.0) * 0.45);
-      rot(head, 0, 0, Math.sin(t * 3.5) * 0.08);
+      rotWorld(rArm, 0, 0, 1.85);
+      rotWorld(rFore, 0, 0, Math.sin(t * 7.0) * 0.42);
+      rotWorld(head, 0, 0, Math.sin(t * 3.5) * 0.08);
     }
   }
 
