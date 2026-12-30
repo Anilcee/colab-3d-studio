@@ -30,6 +30,13 @@ def role(name):
 def map_humanoid(parents, positions, *, left_sign=-1):
     """Use named roles first. For anonymous rigs, left defaults to viewer-left."""
     result = {r: n for n in parents if (r := role(n))}
+    used = set(result.values())
+
+    def assign(key, name):
+        if key not in result and name not in used:
+            result[key] = name
+            used.add(name)
+
     if all(s + k in result for s in ("Left", "Right") for k in ("Arm", "UpLeg")):
         return result
 
@@ -87,10 +94,10 @@ def map_humanoid(parents, positions, *, left_sign=-1):
     _, legs = best_pair(hips, True)
     if not legs:
         return result
-    result.setdefault("Hips", hips)
+    assign("Hips", hips)
     for side, path in zip(("Left", "Right"), legs):
         for part, n in zip(("UpLeg", "Leg", "Foot", "ToeBase"), path):
-            result.setdefault(side + part, n)
+            assign(side + part, n)
 
     torso = [b for b in branches(hips, 12) if b[0] not in (legs[0][0], legs[1][0])]
     if not torso:
@@ -104,11 +111,11 @@ def map_humanoid(parents, positions, *, left_sign=-1):
     _, arms = best_pair(chest, False)
     split = spine.index(chest) + 1 if arms else max(1, len(spine) - 2)
     for part, n in zip(("Spine", "Spine1", "Spine2"), spine[:split]):
-        result.setdefault(part, n)
+        assign(part, n)
     for part, n in zip(("Neck", "Head") if len(spine) > split + 1 else ("Head",), spine[split:]):
-        result.setdefault(part, n)
+        assign(part, n)
     for side, path in zip(("Left", "Right"), arms or ()):
         parts = ("Shoulder", "Arm", "ForeArm", "Hand")
         for part, n in zip(parts[-len(path):], path):
-            result.setdefault(side + part, n)
+            assign(side + part, n)
     return result

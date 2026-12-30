@@ -7,6 +7,50 @@ from fastapi.testclient import TestClient
 from studio3d.humanoid_map import map_humanoid, role
 from studio3d.mesh_ops import _read_binary, build_demo_humanoid_glb, inspect_glb
 from studio3d.server import create_app
+from studio3d.workers.animation_worker import PROFILES, clean_head_weights, rigid_armor_weights
+
+
+def test_animation_profiles():
+    assert PROFILES["standard"] == {}
+    assert PROFILES["heavy"] == {
+        "LeftShoulder": 0, "RightShoulder": 0, "Neck": 0, "Head": .25,
+        "Spine": .75, "Spine1": .55, "Spine2": .40,
+    }
+    surface = {"Head": .85, "Neck": .15}
+    rigid = {"Head", "LeftShoulder", "RightShoulder"}
+    hardened = rigid_armor_weights(surface, rigid)
+    assert np.isclose(hardened["Head"], .97)
+    assert np.isclose(sum(hardened.values()), 1)
+    for weights in ({"Head": .55, "Neck": .45}, {"Leg": .9, "Foot": .1}):
+        assert rigid_armor_weights(weights, rigid) == weights
+
+
+def test_clean_head_weights():
+    leaks = {"LeftArm", "RightArm", "LeftShoulder", "RightShoulder"}
+    weights = {"Head": .35, "Neck": .25, **dict.fromkeys(leaks, .1)}
+    cleaned = clean_head_weights(weights, "Head", leaks)
+    assert set(cleaned) == {"Head", "Neck"}
+    assert np.isclose(cleaned["Head"], .35 / .60)
+    assert np.isclose(sum(cleaned.values()), 1)
+    for untouched in ({"Head": .34, "Neck": .33, "LeftArm": .33},
+                      {"Head": .4, "LeftArm": .6}, {"RightShoulder": 1}, {}):
+        assert clean_head_weights(untouched, "Head", leaks) == untouched
+
+
+def test_named_bones_are_not_reused_by_inference():
+    parents = {"Hips": None, "Head": "Hips"}
+    positions = {"Hips": (0, 0, 1), "Head": (0, 0, 2)}
+    for x in (-1, 1):
+        parent = "Hips"
+        for z in (.9, .5, .1):
+            name = f"joint_{x}_{z}"
+            parents[name] = parent
+            positions[name] = (x * .2, 0, z)
+            parent = name
+    mapping = map_humanoid(parents, positions)
+    assert mapping["Head"] == "Head" and "LeftLeg" in mapping
+    assert len(set(mapping.values())) == len(mapping)
+
 
 
 def test_mixamo_and_ue():
@@ -49,7 +93,7 @@ def test_stocky_34_bones():
     assert map_humanoid(dict(reversed(list(parents.items()))), pos) == expected
 
 
-def test_demo_animate(tmp_path):
+def test_demo_animate(tmp_path, monkeypatch):
     with TestClient(create_app(workspace_dir=tmp_path, demo_mode=True)) as client:
         source = tmp_path / "model.glb"
         build_demo_humanoid_glb(source)
@@ -57,8 +101,8 @@ def test_demo_animate(tmp_path):
         form = {"asset_id": asset["asset_id"]}
         assert client.post("/api/animate", data=form).status_code == 400
 
-        def wait(url):
-            response = client.post(url, data=form)
+        def wait(url, **kwargs):
+            response = client.post(url, data=form, **kwargs)
             assert response.status_code == 200, response.text
             for _ in range(100):
                 state = client.get("/api/jobs/" + response.json()["job_id"]).json()
@@ -69,6 +113,8 @@ def test_demo_animate(tmp_path):
             raise AssertionError("timeout")
 
         wait("/api/rig")
+        invalid = client.post("/api/animate", data={**form, "anim_profile": "unknown"})
+        assert invalid.status_code == 400 and "profil" in invalid.json()["detail"]
         assert client.post("/api/animate", data=form, files={
             "anim_file": ("empty.glb", source.read_bytes())}).status_code == 400
         result = wait("/api/animate")
@@ -98,6 +144,17 @@ def test_demo_animate(tmp_path):
                 if channel["target"]["path"] == "rotation":
                     assert np.allclose(np.linalg.norm(v, axis=1), 1)
 
+        received = []
+
+        def fake_worker(paths, rig, target, custom, *, on_log, anim_profile):
+            received.append(anim_profile)
+            target.write_bytes(custom.read_bytes())
+
+        monkeypatch.setattr("studio3d.workers.env_manager.run_animate_worker", fake_worker)
+        form["anim_profile"] = "heavy"
+        wait("/api/animate", files={"anim_file": ("motion.glb", output.read_bytes())})
+        assert received == ["heavy"]
+
 
 def test_animate_worker_reuses_rig_and_cached_downloads(tmp_path, monkeypatch):
     import io
@@ -124,7 +181,11 @@ def test_animate_worker_reuses_rig_and_cached_downloads(tmp_path, monkeypatch):
     custom = tmp_path / "UAL1_Standard.glb"
     for source in (None, None, custom):
         env.run_animate_worker(paths, tmp_path / "rig.glb", tmp_path / "output.glb", source)
-    assert len(calls) == 3 and all(cmd[0] == str(py) for cmd in calls)
+    env.run_animate_worker(paths, tmp_path / "rig.glb", tmp_path / "output.glb", custom,
+                           anim_profile="heavy")
+    assert json.loads(calls[0][-1])["anim_profile"] == "standard"
+    assert json.loads(calls[3][-1])["anim_profile"] == "heavy"
+    assert len(calls) == 4 and all(cmd[0] == str(py) for cmd in calls)
     assert downloads == [f"https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/{n}.glb"
                          for n in ("Soldier", "Xbot")]
     assert json.loads(calls[0][-1]) == json.loads(calls[1][-1])

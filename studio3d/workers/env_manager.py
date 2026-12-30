@@ -737,7 +737,8 @@ def run_rig_worker(
 
 
 def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
-                       anim_file: Optional[Path] = None, on_log: Optional[LogFn] = None) -> None:
+                       anim_file: Optional[Path] = None, on_log: Optional[LogFn] = None,
+                       *, anim_profile: str = "standard") -> None:
     """Reuse a live Blender interpreter. Never bootstrap a rig environment here."""
     exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     for key in ("rig_skintokens", "rig_mia"):
@@ -765,6 +766,6 @@ def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
         for name in ("Soldier", "Xbot")
     ]
     payload = dict(target=str(input_glb.resolve()), output=str(output_glb.resolve()),
-                   sources=[str(path.resolve()) for path in sources])
+                   sources=[str(path.resolve()) for path in sources], anim_profile=anim_profile)
     script = Path(__file__).resolve().with_name("animation_worker.py")
     _stream_cmd([str(py), "-u", str(script), json.dumps(payload)], env=env, on_log=on_log)
