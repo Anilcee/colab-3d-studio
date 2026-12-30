@@ -162,3 +162,14 @@ def open_colab_proxy_window(port: int, path: str = "/") -> bool:
         return True
     except Exception:
         return False
+
+
+def open_colab_proxy_iframe(port: int, path: str = "/", height: int = 860) -> bool:
+    """Embed the Web Studio directly inside the Colab cell output (same tab — never suspends on mobile)."""
+    try:
+        from google.colab import output  # type: ignore
+
+        output.serve_kernel_port_as_iframe(port, path=path, height=height)
+        return True
+    except Exception:
+        return False
