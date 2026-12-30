@@ -5,9 +5,17 @@ from pathlib import Path
 import struct
 import sys
 
+import importlib.util
+
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from studio3d.humanoid_map import map_humanoid
+    _hm_path = Path(__file__).resolve().parents[1] / "humanoid_map.py"
+    _spec = importlib.util.spec_from_file_location("_studio3d_humanoid_map", _hm_path)
+    _mod = importlib.util.module_from_spec(_spec)
+    assert _spec and _spec.loader
+    _spec.loader.exec_module(_mod)
+    map_humanoid = _mod.map_humanoid
+else:
+    from studio3d.humanoid_map import map_humanoid
 
 
 def load(path):
