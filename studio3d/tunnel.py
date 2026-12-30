@@ -108,7 +108,15 @@ def start_cloudflared_tunnel(
     """Start a quick Cloudflare Tunnel pointing to localhost:port and return (process, public_url)."""
     binary = ensure_cloudflared(bin_dir, drive_cache_dir=drive_cache_dir)
     proc = subprocess.Popen(
-        [str(binary), "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        [
+            str(binary),
+            "tunnel",
+            "--url",
+            f"http://127.0.0.1:{port}",
+            "--protocol",
+            "http2",
+            "--no-autoupdate",
+        ],
         env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "STUDIO3D_TOKEN")},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
