@@ -1,6 +1,6 @@
 """Isolated GPU worker for Auto-Rigging (Make-It-Animatable + SkinTokens).
 
-Executed inside venv_rig (Python 3.11 + PyTorch 2.7 + bpy) so it never conflicts with generation deps.
+Executed inside venv_rig (Python 3.11 + PyTorch + bpy) so it never conflicts with generation deps.
 """
 
 from __future__ import annotations
@@ -35,39 +35,30 @@ def run_make_it_animatable(repo_dir: Path, input_glb: Path, output_glb: Path) ->
 
     import app as mia_app  # type: ignore
 
-    mia_app.init_models()
-    db = mia_app.DB()
-    print(f"[rig_worker] Running MIA inference on {input_glb.name}...", flush=True)
-    for _ in mia_app._pipeline(
-        str(input_glb),
-        is_gs=False,
-        no_fingers=True,
-        bw_fix=True,
-        reset_to_rest=False,
-        db=db,
-    ):
-        pass
+    _run_mia(mia_app, input_glb, output_glb)
 
-    # Locate exported rigged GLB from MIA's DB fields or output_dir
-    candidates = []
-    for attr in ("anim_vis_path", "anim_path", "rest_vis_path"):
-        val = getattr(db, attr, None)
-        if val and Path(val).is_file() and str(val).lower().endswith(".glb"):
-            candidates.append(Path(val))
-    if not candidates and db.output_dir and Path(db.output_dir).is_dir():
-        candidates = sorted(
-            Path(db.output_dir).glob("*.glb"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
 
-    if not candidates:
-        raise RuntimeError(
-            f"Make-It-Animatable completed but no .glb was found (anim_path={db.anim_path}, anim_vis_path={db.anim_vis_path})."
-        )
-
-    shutil.copyfile(candidates[0], output_glb)
-    print(f"[rig_worker] Copied MIA rigged GLB from {candidates[0].name}", flush=True)
+def _run_mia(app, input_glb: Path, output_glb: Path) -> None:
+    # The pinned app uses Gradio components only as dictionary keys in these stages.
+    for key in ("state", "output_joints_coarse", "output_normed_input", "output_sample",
+                "output_joints", "output_bw", "output_rest_lbs", "output_rest_vis",
+                "output_anim", "output_anim_vis"):
+        setattr(app, key, object())
+    app.change_Model3D = lambda value, **kwargs: value
+    app.init_models()
+    db = app.DB()
+    try:
+        app.prepare_input(str(input_glb), False, 0.0, db, True)
+        app.preprocess(db)
+        app.infer(False, db)
+        app.vis(True, "LeftArm", True, db)
+        app.vis_blender(False, True, None, None, None, True, True, db)
+        if not db.anim_vis_path or not Path(db.anim_vis_path).is_file():
+            raise RuntimeError("MIA failed to export rigged GLB via FBX2glTF.")
+        shutil.copyfile(db.anim_vis_path, output_glb)
+    finally:
+        if getattr(db, "output_dir", None):
+            shutil.rmtree(db.output_dir, ignore_errors=True)
 
 
 def main() -> None:

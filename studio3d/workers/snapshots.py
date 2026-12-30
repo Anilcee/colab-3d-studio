@@ -10,6 +10,8 @@ Why this exists:
 
 from __future__ import annotations
 
+import gzip
+import tempfile
 import os
 import platform
 import shutil
@@ -21,7 +23,7 @@ from typing import Callable, Dict, List, Optional
 
 LogFn = Callable[[str], None]
 
-SNAPSHOT_SCHEMA_VERSION = "v1"
+SNAPSHOT_SCHEMA_VERSION = "v2"
 
 
 def _log(on_log: Optional[LogFn], msg: str) -> None:
@@ -157,6 +159,43 @@ def save_env_snapshot(
     return dest
 
 
+def _extract(stream, stage: Path, key: str, original: Path) -> None:
+    # uv can create absolute interpreter links within this environment.
+    root = (stage / key).resolve()
+    with tarfile.open(fileobj=stream, mode="r|") as tf:
+        tf.errorlevel = 2
+        for member in tf:
+            name = Path(member.name)
+            if not name.parts or name.parts[0] != key or ".." in name.parts:
+                raise ValueError("Invalid archive path")
+            dest = stage / name
+            if not dest.resolve().is_relative_to(root) or dest.is_symlink():
+                raise ValueError("Unsafe snapshot destination")
+            if member.issym() or member.islnk():
+                link = Path(member.linkname)
+                if member.issym() and link.is_absolute():
+                    link = root / link.relative_to(original.absolute())
+                    member.linkname = os.path.relpath(link, dest.parent)
+                base = dest.parent if member.issym() else stage
+                if not (base / member.linkname).resolve().is_relative_to(root):
+                    raise ValueError("Unsafe snapshot link")
+            elif not (member.isfile() or member.isdir()):
+                raise ValueError("Unsupported snapshot entry")
+            if hasattr(tarfile, "data_filter"):
+                tf.extract(member, path=stage, filter="data")
+            else:
+                # Earlier Python 3.10 patch releases lack extraction filters.
+                if member.issym() or member.islnk():
+                    raise ValueError("Update Python for safe link support")
+                member.mode &= 0o755
+                tf.extract(member, path=stage, set_attrs=False)
+                if member.isfile():
+                    dest.chmod(member.mode)
+    # Drain padding and check gzip CRC / zstd process exit before swapping.
+    while stream.read(1024 * 1024):
+        pass
+
+
 def restore_env_snapshot(
     envs_root: Path,
     env_key: str,
@@ -170,34 +209,38 @@ def restore_env_snapshot(
 
     envs_root.mkdir(parents=True, exist_ok=True)
     target_dir = envs_root / env_key
-    if target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
-
     t0 = time.monotonic()
-    size_mb = archive.stat().st_size / (1024 * 1024)
-    _log(on_log, f"[Snapshot] Drive önbelleği bulundu ({archive.name}, {size_mb:.1f} MB) -> Yerel SSD'ye açılıyor...")
-
-    # Copy single sequential archive from Drive FUSE to local SSD first, then decompress at NVMe speed
-    local_copy = envs_root / f".restore_{archive.name}"
     try:
-        shutil.copyfile(archive, local_copy)
-        if archive.name.endswith(".tar.zst"):
-            if not has_zstd_cli():
-                raise RuntimeError("zstd CLI required to unpack .tar.zst snapshot.")
-            subprocess.run(
-                ["tar", "--use-compress-program=unzstd -T0", "-xf", str(local_copy), "-C", str(envs_root)],
-                check=True,
-            )
-        else:
-            with tarfile.open(local_copy, "r:gz") as tf:
-                tf.extractall(path=envs_root)
+        with tempfile.TemporaryDirectory(dir=envs_root) as tmp:
+            stage = Path(tmp)
+            local_copy = stage / "archive"
+            shutil.copyfile(archive, local_copy)
+            if archive.name.endswith(".tar.zst"):
+                with subprocess.Popen(["unzstd", "-c", str(local_copy)], stdout=subprocess.PIPE) as proc:
+                    _extract(proc.stdout, stage, env_key, target_dir)
+                if proc.returncode:
+                    raise RuntimeError("Invalid zstd stream")
+            else:
+                with gzip.open(local_copy, "rb") as stream:
+                    _extract(stream, stage, env_key, target_dir)
+            ready = stage / env_key
+            entry = {"rig_mia": "app.py", "rig_skintokens": "demo.py"}.get(env_key, "inference_mv.py")
+            if not (ready / "repo" / entry).is_file() or not any(
+                (ready / "venv" / py).is_file() for py in ("bin/python", "Scripts/python.exe")
+            ):
+                raise ValueError("Incomplete environment")
+            backup = stage / "previous"
+            if target_dir.exists():
+                os.replace(target_dir, backup)
+            try:
+                os.replace(ready, target_dir)
+            except BaseException:
+                if backup.exists():
+                    os.replace(backup, target_dir)
+                raise
     except Exception as exc:
-        _log(on_log, f"[Snapshot] Önbellek açılırken hata ({exc}); sıfırdan temiz kurulum yapılacak.")
-        shutil.rmtree(target_dir, ignore_errors=True)
+        _log(on_log, f"[Snapshot] Restore failed: {exc}")
         return False
-    finally:
-        if local_copy.exists():
-            local_copy.unlink()
 
     dt = time.monotonic() - t0
     _log(on_log, f"[Snapshot] Ortam {dt:.1f} saniyede hazır! (pip/uv kurulumu atlandı)")

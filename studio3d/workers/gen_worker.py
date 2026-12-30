@@ -51,6 +51,26 @@ def _resolve_shared_model_dir(models_root: Path, name: str, legacy_name: str | N
     return target
 
 
+def _valid_weight_file(path: Path) -> bool:
+    """Check tensor payload length without reading multi-GB weights into memory."""
+    if not path.is_file() or not path.stat().st_size:
+        return False
+    try:
+        if path.suffix == ".json":
+            return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        if path.suffix == ".safetensors":
+            with path.open("rb") as stream:
+                size = int.from_bytes(stream.read(8), "little")
+                if not 0 < size <= 100_000_000:
+                    return False
+                header = json.loads(stream.read(size))
+                end = max(v["data_offsets"][1] for k, v in header.items() if k != "__metadata__")
+                return path.stat().st_size == 8 + size + end
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return False
+    return True
+
+
 def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None) -> Path:
     """Download only the needed .safetensors into Drive once (skips ~22 GB unused files)."""
     from huggingface_hub import hf_hub_download, snapshot_download  # type: ignore
@@ -70,22 +90,31 @@ def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None
     cfg_file = hf_hub_download(repo_id, config_name, revision=rev)
     cfg = json.loads(Path(cfg_file).read_text(encoding="utf-8"))
 
+    def complete(directory, files):
+        return all(_valid_weight_file(directory / name) for name in files)
+
+    required = []
     weights: List[str] = []
     for key, stem in cfg["args"]["models"].items():
         if stem.startswith("microsoft/TRELLIS-image-large/"):
             sub_stem = stem.split("/", 2)[2]
-            if not (model_dir / f"{sub_stem}.safetensors").exists():
+            pair = [f"{sub_stem}.json", f"{sub_stem}.safetensors"]
+            required.extend(model_dir / f for f in pair)
+            if not complete(model_dir, pair):
                 snapshot_download(
                     repo_id="microsoft/TRELLIS-image-large",
                     revision="main",
                     local_dir=str(model_dir),
-                    allow_patterns=[f"{sub_stem}.json", f"{sub_stem}.safetensors"],
+                    allow_patterns=[n for n in pair if not complete(model_dir, [n])],
+                    force_download=True,
                     max_workers=3,
                 )
             cfg["args"]["models"][key] = sub_stem
         else:
-            if not (model_dir / f"{stem}.safetensors").exists():
-                weights.extend([f"{stem}.json", f"{stem}.safetensors"])
+            pair = [f"{stem}.json", f"{stem}.safetensors"]
+            required.extend(model_dir / f for f in pair)
+            if not complete(model_dir, pair):
+                weights.extend(n for n in pair if not complete(model_dir, [n]))
 
     if weights:
         print(f"[gen_worker] Eksik {engine} ağırlıkları Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
@@ -94,16 +123,25 @@ def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None
             revision=rev,
             local_dir=str(model_dir),
             allow_patterns=weights + ["LICENSE", "NOTICE"],
+            force_download=True,
             max_workers=3,
         )
 
-    if not any(dino_dir.glob("*.safetensors")):
-        print("[gen_worker] DINOv3 Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
-        snapshot_download("camenduru/dinov3-vitl16-pretrain-lvd1689m", revision=DINO_MODEL_REVISION, local_dir=str(dino_dir), max_workers=3)
-
-    if not any(birefnet_dir.glob("*.safetensors")):
-        print("[gen_worker] BiRefNet (MIT) Drive'a indiriliyor (yalnızca 1 kez)...", flush=True)
-        snapshot_download("ZhengPeng7/BiRefNet", revision=BIREFNET_MODEL_REVISION, local_dir=str(birefnet_dir), max_workers=3)
+    auxiliary = ["config.json", "model.safetensors"]
+    for directory, repo, revision, files in (
+        (dino_dir, "camenduru/dinov3-vitl16-pretrain-lvd1689m", DINO_MODEL_REVISION,
+         auxiliary + ["preprocessor_config.json"]),
+        (birefnet_dir, "ZhengPeng7/BiRefNet", BIREFNET_MODEL_REVISION,
+         auxiliary + ["birefnet.py", "BiRefNet_config.py"]),
+    ):
+        missing = [f for f in files if not _valid_weight_file(directory / f)]
+        if missing:
+            snapshot_download(repo, revision=revision, local_dir=str(directory), max_workers=3,
+                              allow_patterns=missing, force_download=True)
+        required.extend(directory / f for f in files)
+    missing = [str(f) for f in required if not _valid_weight_file(f)]
+    if missing:
+        raise RuntimeError(f"Incomplete model cache: {missing}")
 
     cfg["args"]["rembg_model"]["args"]["model_name"] = str(birefnet_dir)
     if is_tre:

@@ -35,6 +35,7 @@ export class StudioViewer {
     this.controls.enableDamping = true;
     this.controls.target.set(0, 0.9, 0);
 
+    this.loadToken = 0;
     this.loader = new GLTFLoader();
     this.currentRoot = null;
     this.skeletonHelper = null;
@@ -59,13 +60,40 @@ export class StudioViewer {
     this.renderer.setSize(w, h);
   }
 
+  _dispose(root) {
+    const resources = new Set();
+    root.traverse((obj) => {
+      if (obj.geometry) resources.add(obj.geometry);
+      if (obj.skeleton) resources.add(obj.skeleton);
+      for (const material of [obj.material].flat()) {
+        if (!material) continue;
+        resources.add(material);
+        for (const value of Object.values(material)) {
+          if (value?.isTexture) resources.add(value);
+        }
+      }
+    });
+    for (const resource of resources) resource.dispose();
+  }
+
+  _stopClip() {
+    if (!this.mixer) return;
+    this.mixer.stopAllAction();
+    this.mixer.uncacheRoot(this.currentRoot);
+    this.mixer = null;
+  }
+
   clear() {
+    this.loadToken++;
+    this._stopClip();
     if (this.currentRoot) {
       this.scene.remove(this.currentRoot);
+      this._dispose(this.currentRoot);
       this.currentRoot = null;
     }
     if (this.skeletonHelper) {
       this.scene.remove(this.skeletonHelper);
+      this._dispose(this.skeletonHelper);
       this.skeletonHelper = null;
     }
     this.bones = {};
@@ -76,7 +104,18 @@ export class StudioViewer {
 
   async loadGLB(url) {
     this.clear();
-    const gltf = await this.loader.loadAsync(url);
+    const token = this.loadToken;
+    let gltf;
+    try {
+      gltf = await this.loader.loadAsync(url);
+    } catch (error) {
+      if (token !== this.loadToken) return null;
+      throw error;
+    }
+    if (token !== this.loadToken) {
+      this._dispose(gltf.scene);
+      return null;
+    }
     const root = gltf.scene;
     this.currentRoot = root;
     this.scene.add(root);
@@ -151,6 +190,7 @@ export class StudioViewer {
   }
 
   setAnimation(name) {
+    this._stopClip();
     this.activeAnim = name;
     this._resetRestPose();
   }

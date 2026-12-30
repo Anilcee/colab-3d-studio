@@ -103,6 +103,7 @@ def align_multiview_images(
     bboxes: Dict[str, Tuple[int, int, int, int]] = {}
     rgba_sources: Dict[str, Image.Image] = {}
 
+    per_view_after = {}
     for key, img in images.items():
         rgba = ImageOps.exif_transpose(img).convert("RGBA")
         rgba_sources[key] = rgba
@@ -173,7 +174,15 @@ def align_multiview_images(
         canvas = Image.new("RGBA", (canvas_size, canvas_size), bg)
         paste_x = (canvas_size - new_w) // 2
         paste_y = target_bottom_y - new_h
-        canvas.paste(resized, (paste_x, paste_y), resized if has_alpha else None)
+        canvas.paste(resized, (paste_x, paste_y))
+        measured = mask_bbox(extract_foreground_mask(canvas))
+        if measured is None:
+            raise ValueError(f"No foreground after alignment for {key}")
+        _, top, _, bottom = measured
+        per_view_after[key] = {
+            "height_ratio": round((bottom - top) / canvas_size, 4),
+            "bottom_y_ratio": round(bottom / canvas_size, 4),
+        }
         aligned[key] = canvas
 
     # Build 2-row OpenCV diagnostic sheet: Row 1 = BEFORE (raw + red bbox), Row 2 = AFTER (aligned + green rulers)
@@ -215,11 +224,18 @@ def align_multiview_images(
         draw.line((x0 + tile // 2, y_row2, x0 + tile // 2, y_row2 + tile - 1), fill="#38bdf8", width=1)
         draw.text(
             (x0 + 8, y_row2 + tile + 10),
-            f"{key.upper()}  SONRA -> {fill_ratio*100:.0f}% (hizali)",
+            f"{key.upper()}  SONRA -> {per_view_after[key]['height_ratio']*100:.1f}%",
             fill="#6ee7b7",
         )
 
+    def drift(metric):
+        values = [v[metric] for v in per_view_after.values()]
+        return round(max(values) - min(values), 4)
+
     report = {
+        "per_view_after": per_view_after,
+        "height_drift_after": drift("height_ratio"),
+        "baseline_drift_after": drift("bottom_y_ratio"),
         "views": list(aligned.keys()),
         "canvas_size": canvas_size,
         "height_drift_before": height_drift,
@@ -255,12 +271,14 @@ def run_post_gen_qa(
     output_dir: Path,
     visual: object = None,
     size: int = 288,
+    mv_angles: Dict[str, int] | None = None,
 ) -> Dict[str, Any]:
     """Compare generated 3D mesh renders against reference views using OpenCV IoU & Diff Heatmap."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     angle_map = {"front": (0.0, 0.0), "right": (90.0, 0.0), "back": (180.0, 0.0), "left": (270.0, 0.0)}
+    angle_map.update({k: (float(v), 0.0) for k, v in (mv_angles or {}).items()})
     active_angles = {k: angle_map[k] for k in reference_images if k in angle_map}
     if not active_angles:
         active_angles = {"front": (0.0, 0.0)}
@@ -363,6 +381,7 @@ def run_post_gen_qa(
         )
 
     return {
+        "angles": {k: v[0] for k, v in active_angles.items()},
         "mean_iou": mean_iou,
         "score_100": round(mean_iou * 100.0, 1),
         "per_view": per_view_scores,

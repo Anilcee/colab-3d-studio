@@ -59,9 +59,7 @@ def load_trimesh(path: Path) -> trimesh.Trimesh:
         geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
         if not geoms:
             raise ValueError("No mesh geometry found in scene.")
-        if len(geoms) == 1:
-            return geoms[0]
-        return trimesh.util.concatenate(geoms)
+        return loaded.dump(concatenate=True)
     if isinstance(loaded, trimesh.Trimesh):
         return loaded
     raise ValueError(f"Unsupported mesh type: {type(loaded)}")

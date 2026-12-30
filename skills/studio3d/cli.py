@@ -58,9 +58,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=os.environ.get("STUDIO3D_URL", "http://127.0.0.1:8000"),
         help="Base URL of Colab 3D Studio server",
     )
+    parser.add_argument("--token", default=os.getenv("STUDIO3D_TOKEN"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Check remote server & GPU status")
+
+    sub.add_parser("assets", help="List gallery assets")
+    upload = sub.add_parser("upload")
+    upload.add_argument("--file", type=Path, required=True)
+    upload.add_argument("--name", default="")
+    download = sub.add_parser("download")
+    download.add_argument("--asset-id", required=True)
+    download.add_argument("--rigged", action="store_true")
+    download.add_argument("--out", type=Path, required=True)
 
     p_pre = sub.add_parser("preflight", help="Run OpenCV multi-view alignment check")
     p_pre.add_argument("--front", required=True)
@@ -80,6 +90,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_gen.add_argument("--back")
     p_gen.add_argument("--left")
     p_gen.add_argument("--rig", default=None, choices=["make_it_animatable", "skintokens"])
+    p_gen.add_argument("--force-rig", action="store_true", help="Override missing QA or score below 72")
     p_gen.add_argument("--out", default=None, help="Local path to save resulting GLB")
 
     p_rig = sub.add_parser("rig", help="Auto-rig an existing gallery asset")
@@ -89,7 +100,30 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
-    with httpx.Client(base_url=args.url.rstrip("/"), timeout=180.0) as client:
+    headers = {"Authorization": f"Bearer {args.token}"} if args.token else {}
+    with httpx.Client(base_url=args.url.rstrip("/"), headers=headers, timeout=180.0) as client:
+        if args.cmd == "upload":
+            with args.file.open("rb") as stream:
+                r = client.post("/api/upload_glb", data={"name": args.name},
+                                files={"file": (args.file.name, stream, "model/gltf-binary")})
+            r.raise_for_status()
+            print(json.dumps(r.json(), indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd in ("assets", "download"):
+            r = client.get("/api/assets")
+            r.raise_for_status()
+            if args.cmd == "assets":
+                print(json.dumps(r.json(), indent=2, ensure_ascii=False))
+                return 0
+            asset = next((a for a in r.json()["assets"] if a["asset_id"] == args.asset_id), None)
+            key = "rigged_glb" if args.rigged else "glb"
+            url = asset and asset["urls"].get(key)
+            if not url or not url.startswith("/api/files/"):
+                parser.error("Requested asset or GLB unavailable")
+            print(download_file(client, url, args.out))
+            return 0
+
         if args.cmd == "status":
             r = client.get("/api/status")
             r.raise_for_status()
@@ -126,6 +160,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             glb_rel = f"/api/files/{asset_id}/{manifest['glb_file']}"
 
             if args.rig:
+                qa = manifest.get("qa") or {}
+                for warning in qa.get("warnings", []):
+                    print(f"QA: {warning}", file=sys.stderr)
+                score = qa.get("score_100")
+                if score is None or score < 72:
+                    print(f"QA {score}/100 (minimum 72), asset {asset_id}", file=sys.stderr)
+                    if not args.force_rig:
+                        print("Rig skipped. Use --force-rig to override.", file=sys.stderr)
+                        if args.out:
+                            download_file(client, glb_rel, Path(args.out))
+                        return 2
                 r2 = client.post("/api/rig", data={"asset_id": asset_id, "rig_engine": args.rig})
                 r2.raise_for_status()
                 manifest = _wait_for_job(client, r2.json()["job_id"])

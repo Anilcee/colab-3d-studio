@@ -12,6 +12,8 @@ Use this skill whenever the user wants to generate, inspect, auto-rig, or downlo
 1. The user has started `notebooks/Colab_3D_Studio.ipynb` in Google Colab (or `python -m studio3d.server --demo` locally) and provided the base URL.
 2. Set the server URL via `--url <URL>` or environment variable `STUDIO3D_URL`.
 
+3. For protected sessions use the base URL without the query string. Set `STUDIO3D_TOKEN` privately or pass `--token` before the command. Keep session links and tokens out of logs and commits.
+
 ## Commands
 
 All operations go through `python -m skills.studio3d.cli`:
@@ -49,6 +51,15 @@ python -m skills.studio3d.cli --url "$STUDIO3D_URL" rig \
   --out ./assets/models/mezarci_rigged.glb
 ```
 
+### 5. Manage gallery assets
+```bash
+python -m skills.studio3d.cli assets
+python -m skills.studio3d.cli upload --file character.glb --name character
+python -m skills.studio3d.cli download --asset-id ASSET_ID --out character.glb
+python -m skills.studio3d.cli download --asset-id ASSET_ID --rigged --out rigged.glb
+```
+
 ## Quality Checklist (OpenCV Auto-QA)
+- `generate --rig` prints QA warnings and stops before rigging if the score is missing or below 72. It returns exit code 2 and saves the original GLB when `--out` is supplied. Use `--force-rig` to override the check after review.
 - Always inspect the returned `qa.score_100` (mean silhouette IoU) and `qa.warnings`.
 - If `qa.score_100 < 72` or feet appear merged at `Y=5%`, inform the user and suggest trying a new `--seed` or fixing the input A-pose images before rigging.

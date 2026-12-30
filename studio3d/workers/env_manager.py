@@ -37,9 +37,7 @@ WHEEL_HASHES: Dict[str, str] = {
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-a100-v1.0/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "46dd66c72b414d5e2396c0ba1c4ff24fe41ba06a59cf8f1ecb1975cd0eaa20cf",
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-a100-v1.0/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl": "23f601c69d5477f55822e2593baa7bd43b0a92ff47dad952ab59d27f7eadc31c",
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl": "0f37228ac3e617683f2a864839b23890c68e12450937f49098059fa52bc68b8c",
-    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "eba0ad5d5798d61877e73d47e0e8de59b547e6edbd97b982ae8973014b999c6e"
-    if False
-    else "eba0ad5d5798d61877e73d47e0e8de59b547e6edbd97b982ae8973014b997c6e",
+    "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "eba0ad5d5798d61877e73d47e0e8de59b547e6edbd97b982ae8973014b997c6e",
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-l4-v1.1/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl": "6c6c568990d809d404c441b3220cc73bb9b051f6164f9082e519587e090901f4",
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-t4-v1.0/cumesh-0.0.1-cp312-cp312-linux_x86_64.whl": "538e501ebd00f9004a1c1902a2869621dff640b011b16597e545f945264ea7a0",
     "https://github.com/Skquark/AEI-Colab-Notebooks/releases/download/wheels-t4-v1.0/flex_gemm-1.0.0-cp312-cp312-linux_x86_64.whl": "8dac63848c6849be2e7e0dc2c6a1fc781311ea86d5a4d297c0be4f2a1e79ae91",
@@ -115,7 +113,10 @@ def _download_cached(url: str, dest: Path, on_log: Optional[LogFn] = None) -> Pa
             return False
         if expected:
             with p.open("rb") as f:
-                return hashlib.file_digest(f, "sha256").hexdigest() == expected
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                return digest.hexdigest() == expected
         return True
 
     if _valid(dest):
@@ -150,12 +151,13 @@ def _build_worker_env(
     env_box: Path,
     cache_subdir: str,
     extra_cuda_dir: Optional[Path] = None,
+    engine: str = "",
 ) -> Dict[str, str]:
     venv_dir = env_box / "venv"
     uv_py_dir = env_box / "uv_python"
     hf_cache = paths.cache / cache_subdir / "hf"
     torch_cache = paths.cache / "torch"
-    uv_cache = paths.cache / "uv_cache"
+    uv_cache = paths.local_scratch / "uv_cache"
     for d in (hf_cache, torch_cache, uv_cache, uv_py_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -178,13 +180,14 @@ def _build_worker_env(
             "HF_HUB_DISABLE_XET": "1",
             "PYTHONNOUSERSITE": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "ATTN_BACKEND": "sdpa",
-            "SPARSE_ATTN_BACKEND": "sdpa",
+            "ATTN_BACKEND": "flash_attn" if engine == "trellis2" else "sdpa",
+            "SPARSE_ATTN_BACKEND": "flash_attn" if engine == "trellis2" else "sdpa",
             "TOKENIZERS_PARALLELISM": "false",
             "MAX_JOBS": "2",
         }
     )
     env.pop("PYTHONPATH", None)
+    env.pop("STUDIO3D_TOKEN", None)
     if extra_cuda_dir is not None and extra_cuda_dir.exists():
         env["CUDA_HOME"] = str(extra_cuda_dir)
         libs = venv_dir / "lib/python3.12/site-packages/nvidia"
@@ -197,7 +200,10 @@ def _build_worker_env(
 def _python_ok(py: Path, import_check: str, env: Dict[str, str]) -> bool:
     if not py.exists():
         return False
-    return subprocess.call([str(py), "-c", import_check], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    try:
+        return subprocess.call([str(py), "-c", import_check], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    except OSError:
+        return False
 
 
 def _ensure_cuda128_toolkit(cuda_dir: Path, cache_dir: Path, on_log: Optional[LogFn] = None) -> None:
@@ -240,10 +246,7 @@ def ensure_gen_env(
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     check_stmt = "import torch,natten,cumesh,flex_gemm,o_voxel,nvdiffrast.torch; assert natten.HAS_LIBNATTEN"
 
-    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
-    if engine == "trellis2":
-        env["ATTN_BACKEND"] = "flash_attn"
-        env["SPARSE_ATTN_BACKEND"] = "flash_attn"
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
 
     # 1. Already unpacked in current Colab VM?
     if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
@@ -252,7 +255,7 @@ def ensure_gen_env(
 
     # 2. Try fast ~20s tar.zst snapshot restore from Google Drive!
     if restore_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log):
-        env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+        env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
         if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
             if engine == "trellis2" and not _python_ok(py, "import flash_attn", env):
                 uv = _ensure_uv(on_log)
@@ -270,9 +273,9 @@ def ensure_gen_env(
     shutil.rmtree(env_box, ignore_errors=True)
     env_box.mkdir(parents=True, exist_ok=True)
     uv = _ensure_uv(on_log)
-    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
 
-    _stream_cmd([uv, "venv", "--seed", "--python", "3.12", str(venv_dir)], env=env, on_log=on_log)
+    _stream_cmd([uv, "venv", "--managed-python", "--seed", "--python", "3.12", str(venv_dir)], env=env, on_log=on_log)
     _stream_cmd(
         [
             uv,
@@ -295,7 +298,7 @@ def ensure_gen_env(
     )
 
     _ensure_cuda128_toolkit(cuda_dir, paths.wheels, on_log=on_log)
-    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir)
+    env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
 
     py_pkgs = [
         "ninja", "wheel", "setuptools", "packaging", "safetensors", "huggingface_hub",
@@ -443,43 +446,77 @@ def _detach_rig_weight_links(rig_engine: str, repo_dir: Path) -> None:
             link.unlink()
 
 
+def _rig_file_ok(path: Path) -> bool:
+    if not path.is_file() or not path.stat().st_size:
+        return False
+    if path.suffix == ".json":
+        try:
+            return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        except ValueError:
+            return False
+    if path.suffix in (".pth", ".ckpt"):
+        with path.open("rb") as stream:
+            magic = stream.read(2)
+        # Modern torch.save writes a zip central directory at EOF.
+        if magic == b"PK":
+            return zipfile.is_zipfile(path)
+        return magic.startswith(b"\x80") and path.stat().st_size > 1024
+    return path.stat().st_size > 1024
+
+
 def _ensure_rig_weights(
     paths: StudioPaths, rig_engine: str, py: Path, repo_dir: Path, env: Dict[str, str], on_log: Optional[LogFn]
 ) -> None:
     """Ensure model weights exist on persistent Google Drive (zero download if already cached)."""
     _attach_rig_weight_links(paths, rig_engine, repo_dir)
     if rig_engine == "skintokens":
-        exp_dir = repo_dir / "experiments"
-        if not any(exp_dir.rglob("*.safetensors")) and not any(exp_dir.rglob("*.ckpt")) and not any(exp_dir.rglob("*.pt")):
-            if (repo_dir / "download.py").exists():
-                if on_log:
-                    on_log("SkinTokens ağırlıkları Google Drive'a indiriliyor (yalnızca 1 kez)...")
-                _stream_cmd([str(py), "download.py", "--model"], cwd=repo_dir, env=env, on_log=on_log)
+        groups = [
+            ("VAST-AI/SkinTokens", "model", repo_dir, [
+                "experiments/skin_vae_2_10_32768/last.ckpt",
+                "experiments/articulation_xl_quantization_256_token_4/grpo_1400.ckpt",
+            ]),
+            ("Qwen/Qwen3-0.6B", "model", repo_dir / "models/Qwen3-0.6B",
+             ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"]),
+        ]
     else:
-        if not (repo_dir / "output" / "best" / "new" / "bw.pth").exists():
-            if on_log:
-                on_log("Make-It-Animatable ağırlıkları Google Drive'a indiriliyor (yalnızca 1 kez)...")
-            mia_drive = paths.models / "MakeItAnimatable"
-            dl_code = (
-                "from huggingface_hub import snapshot_download; "
-                f"snapshot_download('jasongzy/Make-It-Animatable', "
-                f"allow_patterns=['output/best/new/**', 'data/**'], local_dir={str(mia_drive)!r})"
-            )
-            _stream_cmd([str(py), "-c", dl_code], cwd=repo_dir, env=env, on_log=on_log)
-            _attach_rig_weight_links(paths, rig_engine, repo_dir)
+        checkpoints = [f"output/best/new/{name}.pth" for name in
+                       ("bw", "bw_normal", "joints", "joints_coarse", "pose")]
+        groups = [
+            ("jasongzy/Make-It-Animatable", "model", repo_dir, checkpoints),
+            ("jasongzy/Mixamo", "dataset", repo_dir / "data/Mixamo", ["bones.fbx", "bones_vroid.fbx"]),
+        ]
+
+    for repo, kind, dest, names in groups:
+        missing = [name for name in names if not _rig_file_ok(dest / name)]
+        if not missing:
+            continue
+        if on_log:
+            on_log(f"{repo} eksik dosyalar indiriliyor: {missing}")
+        # Run the hub client inside the isolated environment.
+        code = (
+            "from huggingface_hub import snapshot_download; "
+            f"snapshot_download({repo!r}, repo_type={kind!r}, allow_patterns={missing!r}, "
+            f"local_dir={str(dest)!r}, force_download=True)"
+        )
+        _stream_cmd([str(py), "-c", code], cwd=repo_dir, env=env, on_log=on_log)
+        failed = [name for name in missing if not _rig_file_ok(dest / name)]
+        if failed:
+            raise RuntimeError(f"Incomplete {repo} weights: {failed}")
 
 
 def ensure_rig_env(
     paths: StudioPaths, rig_engine: str, on_log: Optional[LogFn] = None
 ) -> Tuple[Path, Path, Dict[str, str]]:
     """Prepare or restore isolated Python 3.11 environment for Make-It-Animatable or SkinTokens."""
+    if rig_engine == "skintokens" and detect_gpu_tag() in ("t4", "sm75"):
+        raise RuntimeError("SkinTokens requires SM80+ (T4/SM75 unsupported).")
     env_key = "rig_skintokens" if rig_engine == "skintokens" else "rig_mia"
     env_box = paths.envs_root / env_key
     venv_dir = env_box / "venv"
     repo_dir = env_box / "repo"
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     check_stmt = (
-        "import torch,bpy,flash_attn" if rig_engine == "skintokens" else "import torch,bpy,trimesh,pytorch3d"
+        "import torch,bpy,flash_attn" if rig_engine == "skintokens" else "import torch,bpy,trimesh,pytorch3d,torch_cluster,gradio,spaces"
     )
     entry_file = "demo.py" if rig_engine == "skintokens" else "app.py"
 
@@ -505,7 +542,7 @@ def ensure_rig_env(
     uv = _ensure_uv(on_log)
     env = _build_worker_env(paths, env_box, env_key)
 
-    _stream_cmd([uv, "venv", "--seed", "--python", "3.11", str(venv_dir)], env=env, on_log=on_log)
+    _stream_cmd([uv, "venv", "--managed-python", "--seed", "--python", "3.11", str(venv_dir)], env=env, on_log=on_log)
 
     if rig_engine == "skintokens":
         commit = PINNED_MODELS["skintokens"]["code_commit"]
@@ -546,34 +583,27 @@ def ensure_rig_env(
             on_log=on_log,
         )
     else:
-        _stream_cmd(
-            ["git", "clone", "--depth", "1", PINNED_MODELS["make_it_animatable"]["code_repo"], str(repo_dir)],
-            env=env,
-            on_log=on_log,
+        mia = PINNED_MODELS["make_it_animatable"]
+        commit = mia["code_commit"]
+        archive = _download_cached(
+            f"{mia['code_repo']}/archive/{commit}.zip", paths.cache / f"mia_{commit}.zip", on_log
         )
-        # Filter out direct index flags from requirements.txt and pass them cleanly to uv
-        raw_reqs = (repo_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
-        clean_reqs: List[str] = []
-        for line in raw_reqs:
-            s = line.strip()
-            if not s or s.startswith("#") or s.startswith("-"):
-                continue
-            clean_reqs.append(s)
-        clean_req_path = env_box / "mia_reqs_clean.txt"
-        clean_req_path.write_text("\n".join(clean_reqs) + "\nhuggingface_hub\n", encoding="utf-8")
-
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(env_box)
+        (env_box / f"Make-It-Animatable-{commit}").rename(repo_dir)
+        converter = _download_cached(
+            "https://github.com/facebookincubator/FBX2glTF/releases/download/v0.9.7/FBX2glTF-linux-x64",
+            paths.cache / "FBX2glTF-0.9.7", on_log
+        )
+        binary = repo_dir / "util/FBX2glTF"
+        shutil.copyfile(converter, binary)
+        binary.chmod(0o755)
+        # Preserve upstream CUDA indexes and PyG find-links, including the PyTorch3D build.
         _stream_cmd(
-            [
-                uv, "pip", "install", "--python", str(py),
-                "-r", str(clean_req_path),
-                "--extra-index-url", "https://download.pytorch.org/whl/cu121",
-                "--extra-index-url", "https://miropsota.github.io/torch_packages_builder",
-                "--find-links", "https://data.pyg.org/whl/torch-2.1.2+cu121.html",
-                "--index-strategy", "unsafe-best-match",
-            ],
-            cwd=repo_dir,
-            env=env,
-            on_log=on_log,
+            [uv, "pip", "install", "--python", str(py), "-r", "requirements.txt",
+             "--index-strategy", "unsafe-best-match", "gradio<6", "huggingface_hub<1",
+             "torch-cluster==1.6.3+pt21cu121"],
+            cwd=repo_dir, env=env, on_log=on_log,
         )
 
     _stream_cmd([str(py), "-c", check_stmt], cwd=repo_dir, env=env, on_log=on_log)

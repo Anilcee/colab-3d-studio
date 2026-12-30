@@ -1,6 +1,21 @@
 // Frontend controller for Colab 3D Studio Web UI.
 import { StudioViewer } from '/static/viewer.js';
 
+// The server exchanges the initial URL token for an HttpOnly cookie.
+const currentUrl = new URL(location.href);
+if (currentUrl.searchParams.has('token')) {
+  currentUrl.searchParams.delete('token');
+  history.replaceState(null, '', currentUrl);
+}
+
+function addText(parent, tag, className, value = '') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = value;
+  parent.appendChild(node);
+  return node;
+}
+
 const viewer = new StudioViewer(document.getElementById('viewport'));
 const uploadedFiles = { front: null, right: null, back: null, left: null };
 let selectedAsset = null;
@@ -50,11 +65,15 @@ for (const slotName of ['front', 'right', 'back', 'left']) {
   const applyFile = (file) => {
     if (!file) return;
     uploadedFiles[slotName] = file;
+    if (preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
     preview.src = URL.createObjectURL(file);
     preview.classList.remove('hidden');
     label.classList.add('filled');
   };
 
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted && preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
+  });
   input.addEventListener('change', (e) => applyFile(e.target.files[0]));
   label.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -121,19 +140,19 @@ async function runPreflight() {
     badge.className = 'text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300';
 
     const rpt = data.report;
-    const hDrift = ((rpt.height_drift_before || 0) * 100).toFixed(1);
-    const bDrift = ((rpt.baseline_drift_before || 0) * 100).toFixed(1);
-    const perRows = Object.entries(rpt.per_view_before || {})
-      .map(([k, v]) => `<div class="flex justify-between text-[10px] text-slate-400"><span>${k.toUpperCase()}</span><span>Boy %${(v.height_ratio * 100).toFixed(1)} → %84.0 · Taban %${(v.bottom_y_ratio * 100).toFixed(1)} → %92.0</span></div>`)
-      .join('');
     const metrics = el('qa-metrics');
-    metrics.innerHTML = `
-      <div class="font-semibold text-emerald-400">OpenCV Önce → Sonra Düzeltme</div>
-      <div class="flex justify-between text-[10px]"><span>Boy sapması:</span><span class="text-sky-300">%${hDrift} → %0.0</span></div>
-      <div class="flex justify-between text-[10px]"><span>Taban sapması:</span><span class="text-sky-300">%${bDrift} → %0.0</span></div>
-      <div class="border-t border-slate-800 pt-1 mt-1 space-y-0.5">${perRows}</div>
-      <div class="text-[10px] text-slate-400 pt-1">Görsele tıklayarak tam ekran büyüt.</div>
-    `;
+    metrics.replaceChildren();
+    const percent = (ratio) => '%' + (ratio * 100).toFixed(1);
+    const row = (label, before, after) => addText(metrics, 'div', 'text-[10px] text-sky-300',
+      label + ' ' + percent(before) + ' → ' + percent(after));
+    addText(metrics, 'div', 'font-semibold text-emerald-400', 'OpenCV Önce → Sonra');
+    row('Boy sapması', rpt.height_drift_before, rpt.height_drift_after);
+    row('Taban sapması', rpt.baseline_drift_before, rpt.baseline_drift_after);
+    for (const [key, before] of Object.entries(rpt.per_view_before)) {
+      const after = rpt.per_view_after[key];
+      row(key.toUpperCase() + ' · Boy', before.height_ratio, after.height_ratio);
+      row(key.toUpperCase() + ' · Taban', before.bottom_y_ratio, after.bottom_y_ratio);
+    }
     metrics.classList.remove('hidden');
     switchQaTab('preflight');
 
@@ -257,6 +276,9 @@ async function runRig() {
 
 async function selectAsset(asset) {
   selectedAsset = asset;
+  el('qa-score-badge').textContent = '';
+  el('qa-score-badge').classList.add('hidden');
+  el('qa-metrics').classList.add('hidden');
   el('btn-rig').disabled = false;
 
   const glbUrl = asset.urls.rigged_glb || asset.urls.glb;
@@ -266,6 +288,7 @@ async function selectAsset(asset) {
   dl.classList.remove('hidden');
 
   const stats = await viewer.loadGLB(glbUrl);
+  if (!stats || selectedAsset !== asset) return;
   el('hud-tris').textContent = `${stats.triangles.toLocaleString()} üçgen`;
 
   const bonesHud = el('hud-bones');
@@ -283,7 +306,7 @@ async function selectAsset(asset) {
   el('qa-placeholder').classList.add('hidden');
   const score = asset.qa?.score_100;
   const badge = el('qa-score-badge');
-  if (score !== undefined) {
+  if (score != null) {
     badge.textContent = `IoU ${score}%`;
     badge.className =
       score >= 80
@@ -331,16 +354,14 @@ async function refreshGallery(autoSelectId = null) {
     card.className =
       'w-full text-left p-2.5 rounded-lg bg-slate-950 hover:bg-slate-800/80 border border-slate-800 flex items-center justify-between gap-2 transition';
     const isRigged = Boolean(asset.urls.rigged_glb);
-    card.innerHTML = `
-      <div class="min-w-0">
-        <div class="text-xs font-semibold text-slate-100 truncate">${asset.name}</div>
-        <div class="text-[10px] text-slate-400">${asset.engine} · ${asset.glb_info?.triangles ?? '?'} △</div>
-      </div>
-      <div class="flex flex-col items-end gap-1 shrink-0">
-        ${isRigged ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">RIG</span>' : ''}
-        ${asset.qa ? `<span class="text-[10px] text-sky-400">QA ${asset.qa.score_100}%</span>` : ''}
-      </div>
-    `;
+    const info = addText(card, 'div', 'min-w-0');
+    addText(info, 'div', 'text-xs font-semibold text-slate-100 truncate', asset.name);
+    addText(info, 'div', 'text-[10px] text-slate-400',
+      asset.engine + ' · ' + (asset.glb_info?.triangles ?? '?') + ' △');
+    const tags = addText(card, 'div', 'flex flex-col items-end gap-1 shrink-0');
+    if (isRigged) addText(tags, 'span', 'text-[10px] px-1.5 rounded bg-emerald-950 text-emerald-300', 'RIG');
+    if (asset.qa?.score_100 != null) addText(tags, 'span', 'text-[10px] text-sky-400',
+      'QA ' + asset.qa.score_100 + '%');
     card.addEventListener('click', () => selectAsset(asset));
     list.appendChild(card);
 

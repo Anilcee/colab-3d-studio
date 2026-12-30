@@ -55,6 +55,7 @@ PINNED_MODELS = {
         "license": "Check upstream repo",
     },
     "make_it_animatable": {
+        "code_commit": "d60cc7e01ff8da46448e458dbf450e8967b34e77",
         "code_repo": "https://github.com/jasongzy/Make-It-Animatable",
         "license": "MIT",
     },
@@ -81,7 +82,10 @@ class StudioPaths:
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
-        self.local_scratch = Path(self.local_scratch)
+        if Path("/content/drive/MyDrive").exists() or "COLAB_RELEASE_TAG" in os.environ:
+            self.local_scratch = Path("/content/studio3d_runtime")
+        else:
+            self.local_scratch = Path(self.local_scratch)
         self.inputs = self.root / "inputs"
         self.outputs = self.root / "outputs"
         self.models = self.root / "models"
@@ -115,16 +119,14 @@ def detect_paths(
     demo_mode: bool = False,
 ) -> StudioPaths:
     """Resolve storage paths automatically for Colab Drive or local machine."""
+    drive = Path("/content/drive/MyDrive")
     if workspace_dir:
         root = Path(workspace_dir).resolve()
-        scratch = root / ".scratch"
-    elif Path("/content/drive/MyDrive").exists():
-        root = Path("/content/drive/MyDrive") / drive_folder
-        scratch = Path("/content/studio3d_runtime")
+    elif drive.exists():
+        root = drive / drive_folder
     else:
         root = Path(os.environ.get("STUDIO3D_HOME", Path.cwd() / ".studio3d_workspace")).resolve()
-        scratch = root / ".scratch"
-    paths = StudioPaths(root=root, local_scratch=scratch, demo_mode=demo_mode)
+    paths = StudioPaths(root=root, local_scratch=root / ".scratch", demo_mode=demo_mode)
     paths.ensure_dirs()
     return paths
 

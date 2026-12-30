@@ -9,6 +9,9 @@ import io
 import json
 import os
 import queue
+import secrets
+import tempfile
+from urllib.parse import urlencode
 import shutil
 import threading
 import time
@@ -20,7 +23,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -30,6 +34,12 @@ from studio3d.cv_tools import align_multiview_images, run_post_gen_qa
 from studio3d.mesh_ops import build_demo_humanoid_glb, inspect_glb, load_trimesh
 from studio3d.review import generate_review_sheet
 from studio3d.workers.snapshots import list_snapshot_statuses
+
+MAX_IMAGE_BYTES = 16 * 1024**2
+MAX_PIXELS = 16_000_000
+MAX_GLB_BYTES = 128 * 1024**2
+MAX_PENDING = 8
+MAX_HISTORY = 64
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -55,7 +65,8 @@ class JobManager:
     def __init__(self, paths: StudioPaths) -> None:
         self.paths = paths
         self.jobs: Dict[str, JobState] = {}
-        self._queue: queue.Queue[Tuple[str, Any]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[Tuple[str, Any]] = queue.Queue(maxsize=MAX_PENDING)
         self._thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._thread.start()
 
@@ -63,8 +74,14 @@ class JobManager:
         job_id = uuid.uuid4().hex[:12]
         state = JobState(job_id=job_id, kind=kind)
         state.append(f"Job queued ({kind})")
-        self.jobs[job_id] = state
-        self._queue.put((job_id, fn))
+        with self._lock:
+            completed = [k for k, j in self.jobs.items() if j.status in ("done", "error")]
+            if len(self.jobs) - len(completed) >= MAX_PENDING:
+                raise HTTPException(429, "Job queue full.")
+            for key in completed[:-MAX_HISTORY]:
+                del self.jobs[key]
+            self.jobs[job_id] = state
+            self._queue.put_nowait((job_id, fn))
         return state
 
     def _worker_loop(self) -> None:
@@ -84,6 +101,7 @@ class JobManager:
                 state.append(f"ERROR: {exc}")
                 state.append(traceback.format_exc()[-800:])
             finally:
+                del fn
                 self._queue.task_done()
 
 
@@ -112,26 +130,61 @@ def _pil_to_data_url(im: Image.Image) -> str:
 def _read_upload_image(upload: Optional[UploadFile]) -> Optional[Image.Image]:
     if upload is None:
         return None
-    raw = upload.file.read()
-    if not raw:
-        return None
-    return Image.open(io.BytesIO(raw)).convert("RGBA")
+    if upload.size is not None and upload.size > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Image too large.")
+    try:
+        with Image.open(upload.file, formats=("PNG", "JPEG", "WEBP")) as img:
+            if img.width * img.height > MAX_PIXELS:
+                raise HTTPException(413, "Image pixel limit exceeded.")
+            return img.convert("RGBA")
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(413, "Image pixel limit exceeded.") from exc
+    except (OSError, ValueError, SyntaxError, EOFError) as exc:
+        raise HTTPException(400, "Invalid image.") from exc
 
 
 def create_app(
     workspace_dir: str | Path | None = None,
     demo_mode: bool = False,
+    paths: StudioPaths | None = None,
+    auth_token: str | None = None,
 ) -> FastAPI:
-    paths = detect_paths(workspace_dir=workspace_dir, demo_mode=demo_mode)
+    paths = paths or detect_paths(workspace_dir=workspace_dir, demo_mode=demo_mode)
+    paths.ensure_dirs()
     manager = JobManager(paths)
-
+    token = auth_token if auth_token is not None else os.getenv("STUDIO3D_TOKEN")
     app = FastAPI(title="Colab 3D Studio API", version="0.1.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        path = request.url.path
+        initial = request.query_params.get("token") if path == "/" else None
+        if token and path != "/health":
+            supplied = (initial or request.headers.get("authorization", "").removeprefix("Bearer ")
+                        or request.headers.get("x-studio3d-token") or request.cookies.get("studio3d_token", ""))
+            if not secrets.compare_digest(supplied.encode(), token.encode()):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        if request.method == "POST":
+            limit = MAX_GLB_BYTES if path == "/api/upload_glb" else 4 * MAX_IMAGE_BYTES
+            length = request.headers.get("content-length", "")
+            if not length.isdecimal() or int(length) > limit + 1024**2:
+                return JSONResponse({"detail": "Missing or excessive content length"}, status_code=413)
+        # Remove the secret before loading scripts or other page resources.
+        if token and initial and request.method == "GET":
+            response = RedirectResponse("/", status_code=303)
+        else:
+            response = await call_next(request)
+        if token:
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Cache-Control"] = "no-store"
+            if initial:
+                response.set_cookie("studio3d_token", token, httponly=True, samesite="lax",
+                                    secure=request.url.scheme == "https")
+        return response
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -146,7 +199,7 @@ def create_app(
     @app.get("/api/status")
     def status() -> Dict[str, Any]:
         gpu = _detect_gpu()
-        active = next((j.job_id for j in manager.jobs.values() if j.status == "running"), None)
+        active = next((j.job_id for j in manager.jobs.copy().values() if j.status == "running"), None)
         return {
             "version": "0.1.0",
             "demo_mode": paths.demo_mode or not gpu["available"],
@@ -205,20 +258,22 @@ def create_app(
         back: Optional[UploadFile] = File(None),
         left: Optional[UploadFile] = File(None),
     ) -> Dict[str, Any]:
-        raw_images: Dict[str, Image.Image] = {}
-        for key, uf in (("front", front), ("right", right), ("back", back), ("left", left)):
-            im = _read_upload_image(uf)
-            if im is not None:
-                raw_images[key] = im
-        if "front" not in raw_images:
-            raise HTTPException(status_code=400, detail="Front image is required.")
-
+        if engine not in ("pixal3d_mv", "pixal3d", "trellis2"):
+            raise HTTPException(400, "Invalid generation engine.")
+        angles = dict(DEFAULT_MV_ANGLES, right=right_angle, back=back_angle, left=left_angle)
         slug = safe_name(name)
         faces_target, tex_target = PROFILES.get(profile, PROFILES["Boss"])
         res_target, tokens_target = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["balanced"])
         use_demo = paths.demo_mode or not _detect_gpu()["available"]
 
         def run_task(job: JobState) -> Dict[str, Any]:
+            try:
+                raw_images = {}
+                for image_path in image_paths:
+                    with Image.open(image_path) as img:
+                        raw_images[image_path.stem] = img.copy()
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
             folder_name = f"{slug}_{datetime.now():%Y%m%d_%H%M%S}_{job.job_id[:6]}"
             out_dir = paths.outputs / folder_name
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -261,12 +316,7 @@ def create_app(
                     "fov": fov,
                     "matte": matte,
                     "target_height": target_height,
-                    "mv_angles": {
-                        "front": 0,
-                        "right": right_angle,
-                        "back": back_angle,
-                        "left": left_angle,
-                    },
+                    "mv_angles": angles,
                 }
                 run_gen_worker(
                     paths=paths,
@@ -284,7 +334,7 @@ def create_app(
                 tm.vertices, tm.faces, out_dir / "review.png", visual=tm.visual
             )
             qa_report = run_post_gen_qa(
-                tm.vertices, tm.faces, work_images, out_dir, visual=tm.visual
+                tm.vertices, tm.faces, work_images, out_dir, visual=tm.visual, mv_angles=angles
             )
             job.append(
                 f"OpenCV Auto-QA score: {qa_report['score_100']}% (mean silhouette IoU={qa_report['mean_iou']})"
@@ -306,6 +356,7 @@ def create_app(
                     "texture": tex_target,
                     "matte": matte,
                     "views": list(work_images.keys()),
+                    "mv_angles": angles,
                 },
                 "glb_file": glb_path.name,
                 "glb_info": glb_info,
@@ -318,7 +369,18 @@ def create_app(
             )
             return manifest
 
-        state = manager.submit("generate", run_task)
+        staged = Path(tempfile.mkdtemp(dir=paths.jobs_cache))
+        image_paths = []
+        try:
+            for key, uf in (("front", front), ("right", right), ("back", back), ("left", left)):
+                if uf is not None:
+                    image_paths.append(staged / f"{key}.png")
+                    with _read_upload_image(uf) as image:
+                        image.save(image_paths[-1])
+            state = manager.submit("generate", run_task)
+        except Exception:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
         return {"job_id": state.job_id, "status": state.status}
 
     @app.post("/api/upload_glb")
@@ -329,8 +391,9 @@ def create_app(
         orig_name = file.filename or "uploaded.glb"
         if not orig_name.lower().endswith(".glb"):
             raise HTTPException(status_code=400, detail="Yalnızca .glb dosyaları desteklenir.")
-        raw = file.file.read()
-        if not raw:
+        if file.size and file.size > MAX_GLB_BYTES:
+            raise HTTPException(413, "GLB too large.")
+        if not file.size:
             raise HTTPException(status_code=400, detail="Boş dosya yüklendi.")
 
         slug = safe_name(name or Path(orig_name).stem, default="uploaded")
@@ -338,9 +401,9 @@ def create_app(
         out_dir = paths.outputs / folder_name
         out_dir.mkdir(parents=True, exist_ok=True)
         glb_path = out_dir / f"{slug}.glb"
-        glb_path.write_bytes(raw)
-
         try:
+            with glb_path.open("wb") as dest:
+                shutil.copyfileobj(file.file, dest)
             glb_info = inspect_glb(glb_path)
         except Exception as exc:
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -381,24 +444,28 @@ def create_app(
         asset_id: str = Form(...),
         rig_engine: str = Form("make_it_animatable"),
     ) -> Dict[str, Any]:
+        if rig_engine not in ("make_it_animatable", "skintokens"):
+            raise HTTPException(400, "Invalid rig engine.")
         asset_dir = (paths.outputs / asset_id).resolve()
-        if not str(asset_dir).startswith(str(paths.outputs.resolve())) or not asset_dir.is_dir():
+        if not asset_dir.is_relative_to(paths.outputs.resolve()) or asset_dir == paths.outputs.resolve() or not asset_dir.is_dir():
             raise HTTPException(status_code=404, detail="Asset folder not found.")
 
         manifest_path = asset_dir / "manifest.json"
-        if not manifest_path.exists():
+        if not manifest_path.resolve().is_relative_to(asset_dir) or not manifest_path.is_file():
             raise HTTPException(status_code=404, detail="Asset manifest not found.")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         src_glb = asset_dir / manifest["glb_file"]
-        if not src_glb.exists():
+        if not src_glb.resolve().is_relative_to(asset_dir) or not src_glb.is_file():
             raise HTTPException(status_code=404, detail="Source GLB not found.")
 
         use_demo = paths.demo_mode or not _detect_gpu()["available"]
 
         def run_rig_task(job: JobState) -> Dict[str, Any]:
             t0 = time.monotonic()
-            rig_name = f"{manifest['name']}_rigged_{rig_engine}.glb"
+            rig_name = f"{safe_name(manifest['name'])}_rigged_{rig_engine}.glb"
             dest_glb = asset_dir / rig_name
+            if dest_glb.is_symlink():
+                raise ValueError("Invalid output path")
 
             if use_demo:
                 job.append(f"Demo/CPU mode — building Mixamo-compatible rigged GLB ({rig_engine})...")
@@ -485,6 +552,8 @@ def create_app(
             reverse=True,
         ):
             try:
+                if not mpath.resolve().is_relative_to(paths.outputs.resolve()):
+                    continue
                 data = json.loads(mpath.read_text(encoding="utf-8"))
                 folder = mpath.parent.name
                 data["asset_id"] = folder
@@ -519,7 +588,7 @@ def create_app(
     @app.get("/api/files/{asset_id}/{filename}")
     def get_asset_file(asset_id: str, filename: str) -> FileResponse:
         target = (paths.outputs / asset_id / filename).resolve()
-        if not str(target).startswith(str(paths.outputs.resolve())) or not target.is_file():
+        if not target.is_relative_to(paths.outputs.resolve()) or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found.")
         media = "model/gltf-binary" if target.suffix.lower() == ".glb" else None
         return FileResponse(path=str(target), filename=target.name, media_type=media)
@@ -538,7 +607,8 @@ def main() -> None:
 
     import uvicorn
 
-    app = create_app(workspace_dir=args.workspace, demo_mode=args.demo)
+    token = os.getenv("STUDIO3D_TOKEN") or (secrets.token_urlsafe(24) if args.tunnel else None)
+    app = create_app(workspace_dir=args.workspace, demo_mode=args.demo, auth_token=token)
     tunnel_proc = None
     if args.tunnel:
         from studio3d.tunnel import start_cloudflared_tunnel
@@ -547,10 +617,10 @@ def main() -> None:
         tunnel_proc, public_url = start_cloudflared_tunnel(
             args.port, paths.local_scratch / "bin", drive_cache_dir=paths.cache / "bin"
         )
-        print(f"\n=== Colab 3D Studio Public URL: {public_url} ===\n", flush=True)
+        print(f"\n=== Colab 3D Studio Public URL: {public_url}?{urlencode(dict(token=token))} ===\n", flush=True)
 
     try:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=not token)
     finally:
         if tunnel_proc is not None:
             tunnel_proc.terminate()

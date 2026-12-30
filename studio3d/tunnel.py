@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import os
+import queue
+import threading
 import platform
 import re
 import shutil
@@ -55,7 +56,7 @@ def ensure_cloudflared(bin_dir: Path, drive_cache_dir: Optional[Path] = None) ->
 def start_cloudflared_tunnel(
     port: int,
     bin_dir: Path,
-    timeout_lines: int = 120,
+    timeout_seconds: float = 60,
     drive_cache_dir: Optional[Path] = None,
 ) -> Tuple[subprocess.Popen, str]:
     """Start a quick Cloudflare Tunnel pointing to localhost:port and return (process, public_url)."""
@@ -65,27 +66,44 @@ def start_cloudflared_tunnel(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
     assert proc.stdout is not None
-    for _ in range(timeout_lines):
-        line = proc.stdout.readline()
-        if not line:
-            break
-        match = pattern.search(line)
-        if match:
-            return proc, match.group(0)
-    proc.terminate()
-    raise RuntimeError("Timed out waiting for trycloudflare.com URL.")
+    result = queue.Queue()
+
+    def drain():
+        found = False
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                if not found and (match := pattern.search(line)):
+                    result.put(match.group(0))
+                    found = True
+        finally:
+            if not found:
+                result.put(None)
+
+    try:
+        threading.Thread(target=drain, daemon=True).start()
+        try:
+            url = result.get(timeout=timeout_seconds)
+        except queue.Empty as exc:
+            raise RuntimeError("Timed out waiting for trycloudflare.com URL.") from exc
+        if not url:
+            raise RuntimeError("Cloudflared exited before publishing a URL.")
+        return proc, url
+    except BaseException:
+        proc.terminate()
+        raise
 
 
-def open_colab_proxy_window(port: int) -> bool:
+def open_colab_proxy_window(port: int, path: str = "/") -> bool:
     """Expose port via Colab's built-in authenticated proxy if running inside Google Colab."""
     try:
         from google.colab import output  # type: ignore
 
-        output.serve_kernel_port_as_window(port, path="/")
+        output.serve_kernel_port_as_window(port, path=path)
         return True
     except Exception:
         return False

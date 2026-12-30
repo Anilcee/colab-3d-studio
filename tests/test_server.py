@@ -56,7 +56,7 @@ def test_full_demo_workflow_preflight_generate_rig(tmp_path: Path):
     # 3. Generate GLB in Demo Mode
     r_gen = client.post(
         "/api/generate",
-        data={"name": "mezarci_test", "engine": "pixal3d_mv", "profile": "Boss"},
+        data={"name": "mezarci_test", "engine": "pixal3d_mv", "profile": "Boss", "right_angle": 65},
         files=files,
     )
     assert r_gen.status_code == 200
@@ -64,6 +64,8 @@ def test_full_demo_workflow_preflight_generate_rig(tmp_path: Path):
     assert gen_job["status"] == "done", gen_job
     asset_id = gen_job["result"]["asset_id"]
     assert gen_job["result"]["qa"]["score_100"] > 0
+    assert gen_job["result"]["qa"]["angles"]["right"] == 65
+    assert not list((tmp_path / ".scratch/jobs_cache").iterdir())
 
     # 4. Auto-Rig the generated asset
     r_rig = client.post(
