@@ -1,5 +1,7 @@
 # Colab 3D Studio
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Anilcee/colab-3d-studio/blob/main/notebooks/Colab_3D_Studio.ipynb)
+
 **Colab Pro GPU (L4 / A100)** üzerinde çalışan, tarayıcı tabanlı **Three.js Web Stüdyosu**, **OpenCV Multi-View Hizalama & Auto-QA**, **Pixal3D MV / TRELLIS.2** üretim hattı, **Make-It-Animatable + SkinTokens** otomatik iskeletlendirme ve **yerel AI Ajan Skill'i** içeren açık kaynak 3D asset üretim sistemi.
 
 ## Özellikler
