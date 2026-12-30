@@ -1,0 +1,412 @@
+// Frontend controller for Colab 3D Studio Web UI.
+import { StudioViewer } from '/static/viewer.js';
+
+const viewer = new StudioViewer(document.getElementById('viewport'));
+const uploadedFiles = { front: null, right: null, back: null, left: null };
+let selectedAsset = null;
+
+const el = (id) => document.getElementById(id);
+
+function appendLog(line) {
+  const box = el('log-console');
+  box.textContent += (box.textContent ? '\n' : '') + line;
+  box.scrollTop = box.scrollHeight;
+}
+
+function setStatusPill(text, tone = 'neutral') {
+  const pill = el('job-status-pill');
+  pill.textContent = text;
+  const styles = {
+    neutral: 'bg-slate-800 text-slate-400',
+    running: 'bg-sky-900/80 text-sky-300',
+    done: 'bg-emerald-900/80 text-emerald-300',
+    error: 'bg-rose-900/80 text-rose-300',
+  };
+  pill.className = `text-[10px] px-1.5 py-0.5 rounded ${styles[tone] || styles.neutral}`;
+}
+
+function switchQaTab(name) {
+  document.querySelectorAll('.qa-tab').forEach((btn) => {
+    const active = btn.dataset.qatab === name;
+    btn.className = active
+      ? 'qa-tab px-2 py-1 rounded text-[11px] font-medium bg-sky-600 text-white'
+      : 'qa-tab px-2 py-1 rounded text-[11px] font-medium bg-slate-800 text-slate-300 hover:bg-slate-700';
+  });
+  for (const key of ['preflight', 'heatmap', 'review']) {
+    el(`pane-${key}`).classList.toggle('hidden', key !== name);
+  }
+}
+
+document.querySelectorAll('.qa-tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchQaTab(btn.dataset.qatab));
+});
+
+// Setup upload slots (click + drag-and-drop)
+for (const slotName of ['front', 'right', 'back', 'left']) {
+  const input = el(`file-${slotName}`);
+  const label = input.closest('.drop-slot');
+  const preview = label.querySelector('.preview');
+
+  const applyFile = (file) => {
+    if (!file) return;
+    uploadedFiles[slotName] = file;
+    preview.src = URL.createObjectURL(file);
+    preview.classList.remove('hidden');
+    label.classList.add('filled');
+  };
+
+  input.addEventListener('change', (e) => applyFile(e.target.files[0]));
+  label.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    label.classList.add('border-sky-400');
+  });
+  label.addEventListener('dragleave', () => label.classList.remove('border-sky-400'));
+  label.addEventListener('drop', (e) => {
+    e.preventDefault();
+    label.classList.remove('border-sky-400');
+    if (e.dataTransfer.files.length) applyFile(e.dataTransfer.files[0]);
+  });
+}
+
+async function fetchStatus() {
+  const res = await fetch('/api/status');
+  const data = await res.json();
+  el('gpu-label').textContent = `GPU: ${data.gpu.name}${data.gpu.vram_gb ? ` (${data.gpu.vram_gb} GB)` : ''}`;
+  const badge = el('mode-badge');
+  if (data.demo_mode) {
+    badge.textContent = 'Demo / Yerel Mod';
+    badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-700';
+  } else {
+    badge.textContent = 'Colab GPU Aktif';
+    badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700';
+  }
+}
+
+async function runPreflight() {
+  if (!uploadedFiles.front) {
+    alert('Önce en azından Ön (0°) görselini yükle.');
+    return;
+  }
+  const fd = new FormData();
+  for (const [k, f] of Object.entries(uploadedFiles)) {
+    if (f) fd.append(k, f);
+  }
+  setStatusPill('Hizalanıyor', 'running');
+  appendLog('OpenCV Pre-Flight hizalama çalıştırılıyor...');
+  try {
+    const res = await fetch('/api/preflight', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Preflight hatası');
+
+    el('qa-placeholder').classList.add('hidden');
+    const imgPre = el('img-preflight');
+    imgPre.src = data.preview_data_url;
+    imgPre.classList.remove('hidden');
+
+    const badge = el('qa-score-badge');
+    badge.textContent = 'Hizalandı ✓';
+    badge.className = 'text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300';
+
+    const rpt = data.report;
+    const hDrift = ((rpt.height_drift_before || 0) * 100).toFixed(1);
+    const bDrift = ((rpt.baseline_drift_before || 0) * 100).toFixed(1);
+    const perRows = Object.entries(rpt.per_view_before || {})
+      .map(([k, v]) => `<div class="flex justify-between text-[10px] text-slate-400"><span>${k.toUpperCase()}</span><span>Boy %${(v.height_ratio * 100).toFixed(1)} → %84.0 · Taban %${(v.bottom_y_ratio * 100).toFixed(1)} → %92.0</span></div>`)
+      .join('');
+    const metrics = el('qa-metrics');
+    metrics.innerHTML = `
+      <div class="font-semibold text-emerald-400">OpenCV Önce → Sonra Düzeltme</div>
+      <div class="flex justify-between text-[10px]"><span>Boy sapması:</span><span class="text-sky-300">%${hDrift} → %0.0</span></div>
+      <div class="flex justify-between text-[10px]"><span>Taban sapması:</span><span class="text-sky-300">%${bDrift} → %0.0</span></div>
+      <div class="border-t border-slate-800 pt-1 mt-1 space-y-0.5">${perRows}</div>
+      <div class="text-[10px] text-slate-400 pt-1">Görsele tıklayarak tam ekran büyüt.</div>
+    `;
+    metrics.classList.remove('hidden');
+    switchQaTab('preflight');
+
+    const ul = el('qa-warnings');
+    ul.innerHTML = '';
+    const warns = data.report.warnings || [];
+    if (!warns.length) {
+      appendLog('OpenCV Pre-Flight: Tüm açılar hizalandı, sapma düşük.');
+    } else {
+      warns.forEach((w) => {
+        const li = document.createElement('li');
+        li.textContent = w;
+        ul.appendChild(li);
+        appendLog(`Uyarı: ${w}`);
+      });
+    }
+    setStatusPill('Hazır', 'done');
+  } catch (err) {
+    appendLog(`HATA: ${err.message}`);
+    setStatusPill('Hata', 'error');
+  }
+}
+
+function subscribeJob(jobId, onComplete) {
+  const es = new EventSource(`/api/jobs/${jobId}/events`);
+  es.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'log') {
+      appendLog(msg.line);
+    } else if (msg.type === 'status') {
+      es.close();
+      if (msg.status === 'done') {
+        setStatusPill('Tamamlandı', 'done');
+        onComplete(msg.result);
+      } else {
+        setStatusPill('Hata', 'error');
+      }
+      el('btn-generate').disabled = false;
+      el('btn-rig').disabled = !selectedAsset;
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    el('btn-generate').disabled = false;
+  };
+}
+
+async function runGenerate() {
+  if (!uploadedFiles.front) {
+    alert('Önce en azından Ön (0°) görselini yükle.');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('name', el('inp-name').value || 'character');
+  fd.append('engine', el('sel-engine').value);
+  fd.append('profile', el('sel-profile').value);
+  fd.append('quality', el('sel-quality').value);
+  fd.append('seed', el('inp-seed').value || '42');
+  fd.append('auto_align', el('chk-align').checked ? 'true' : 'false');
+  fd.append('matte', el('chk-matte').checked ? 'true' : 'false');
+  for (const [k, f] of Object.entries(uploadedFiles)) {
+    if (f) fd.append(k, f);
+  }
+
+  el('btn-generate').disabled = true;
+  el('log-console').textContent = '';
+  setStatusPill('Üretiliyor...', 'running');
+  try {
+    const res = await fetch('/api/generate', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Üretim başlatılamadı');
+    subscribeJob(data.job_id, async (manifest) => {
+      await refreshGallery(manifest.asset_id);
+    });
+  } catch (err) {
+    appendLog(`HATA: ${err.message}`);
+    setStatusPill('Hata', 'error');
+    el('btn-generate').disabled = false;
+  }
+}
+
+async function runRig() {
+  if (!selectedAsset) return;
+  const fd = new FormData();
+  fd.append('asset_id', selectedAsset.asset_id);
+  fd.append('rig_engine', el('sel-rig-engine').value);
+
+  el('btn-rig').disabled = true;
+  setStatusPill('Rigleniyor...', 'running');
+  try {
+    const res = await fetch('/api/rig', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Rig başlatılamadı');
+    subscribeJob(data.job_id, async (manifest) => {
+      await refreshGallery(manifest.asset_id);
+    });
+  } catch (err) {
+    appendLog(`HATA: ${err.message}`);
+    setStatusPill('Hata', 'error');
+    el('btn-rig').disabled = false;
+  }
+}
+
+async function selectAsset(asset) {
+  selectedAsset = asset;
+  el('btn-rig').disabled = false;
+
+  const glbUrl = asset.urls.rigged_glb || asset.urls.glb;
+  el('hud-name').textContent = `${asset.name}${asset.urls.rigged_glb ? ' (Rigged)' : ''}`;
+  const dl = el('btn-download-glb');
+  dl.href = glbUrl;
+  dl.classList.remove('hidden');
+
+  const stats = await viewer.loadGLB(glbUrl);
+  el('hud-tris').textContent = `${stats.triangles.toLocaleString()} üçgen`;
+
+  const bonesHud = el('hud-bones');
+  const animBar = el('anim-bar');
+  if (stats.boneCount > 0) {
+    bonesHud.textContent = `${stats.boneCount} kemik`;
+    bonesHud.classList.remove('hidden');
+    animBar.classList.remove('hidden');
+  } else {
+    bonesHud.classList.add('hidden');
+    animBar.classList.add('hidden');
+  }
+
+  // Update QA diagnostics panel
+  el('qa-placeholder').classList.add('hidden');
+  const score = asset.qa?.score_100;
+  const badge = el('qa-score-badge');
+  if (score !== undefined) {
+    badge.textContent = `IoU ${score}%`;
+    badge.className =
+      score >= 80
+        ? 'text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-950 text-emerald-300'
+        : 'text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-950 text-amber-300';
+  }
+  for (const [imgId, urlKey] of [
+    ['img-preflight', 'preflight'],
+    ['img-heatmap', 'heatmap'],
+    ['img-review', 'review'],
+  ]) {
+    const img = el(imgId);
+    if (asset.urls[urlKey]) {
+      img.src = asset.urls[urlKey];
+      img.classList.remove('hidden');
+    } else {
+      img.classList.add('hidden');
+    }
+  }
+  el('heatmap-legend').classList.toggle('hidden', !asset.urls.heatmap);
+  el('review-legend').classList.toggle('hidden', !asset.urls.review);
+  if (asset.urls.heatmap) switchQaTab('heatmap');
+  const ul = el('qa-warnings');
+  ul.innerHTML = '';
+  for (const w of [...(asset.preflight?.warnings || []), ...(asset.qa?.warnings || [])]) {
+    const li = document.createElement('li');
+    li.textContent = w;
+    ul.appendChild(li);
+  }
+}
+
+async function refreshGallery(autoSelectId = null) {
+  const res = await fetch('/api/assets');
+  const data = await res.json();
+  const list = el('gallery-list');
+  list.innerHTML = '';
+
+  if (!data.assets.length) {
+    list.innerHTML = '<p class="text-xs text-slate-500">Henüz kayıtlı model yok.</p>';
+    return;
+  }
+
+  for (const asset of data.assets) {
+    const card = document.createElement('button');
+    card.className =
+      'w-full text-left p-2.5 rounded-lg bg-slate-950 hover:bg-slate-800/80 border border-slate-800 flex items-center justify-between gap-2 transition';
+    const isRigged = Boolean(asset.urls.rigged_glb);
+    card.innerHTML = `
+      <div class="min-w-0">
+        <div class="text-xs font-semibold text-slate-100 truncate">${asset.name}</div>
+        <div class="text-[10px] text-slate-400">${asset.engine} · ${asset.glb_info?.triangles ?? '?'} △</div>
+      </div>
+      <div class="flex flex-col items-end gap-1 shrink-0">
+        ${isRigged ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">RIG</span>' : ''}
+        ${asset.qa ? `<span class="text-[10px] text-sky-400">QA ${asset.qa.score_100}%</span>` : ''}
+      </div>
+    `;
+    card.addEventListener('click', () => selectAsset(asset));
+    list.appendChild(card);
+
+    if (autoSelectId && asset.asset_id === autoSelectId) {
+      selectAsset(asset);
+    }
+  }
+}
+
+// Viewport toggles
+el('tog-wire').addEventListener('click', (e) => {
+  const on = !viewer.wireframe;
+  viewer.setWireframe(on);
+  e.target.classList.toggle('bg-sky-600/80', on);
+  e.target.classList.toggle('text-white', on);
+});
+el('tog-skel').addEventListener('click', (e) => {
+  const on = !viewer.showSkeleton;
+  viewer.setSkeletonVisible(on);
+  e.target.classList.toggle('bg-emerald-600/80', on);
+  e.target.classList.toggle('text-white', on);
+});
+el('tog-grid').addEventListener('click', (e) => {
+  const on = !viewer.grid.visible;
+  viewer.setGridVisible(on);
+  e.target.classList.toggle('bg-sky-600/80', on);
+  e.target.classList.toggle('text-white', on);
+});
+
+document.querySelectorAll('.anim-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.anim-btn').forEach((b) => {
+      b.className = 'anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200';
+    });
+    btn.className = 'anim-btn px-2.5 py-1 rounded text-xs bg-sky-600 text-white';
+    viewer.setAnimation(btn.dataset.anim);
+  });
+});
+
+el('btn-preflight').addEventListener('click', runPreflight);
+el('btn-generate').addEventListener('click', runGenerate);
+el('btn-rig').addEventListener('click', runRig);
+el('btn-refresh').addEventListener('click', () => refreshGallery());
+
+async function uploadExistingGLB(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.glb')) {
+    alert('Lütfen .glb uzantılı bir 3D model seç.');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  setStatusPill('GLB Yükleniyor', 'running');
+  appendLog(`Hazır GLB yükleniyor: ${file.name}...`);
+  try {
+    const res = await fetch('/api/upload_glb', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'GLB yüklenemedi');
+    appendLog(`Yüklendi: ${data.name} (${data.glb_info.triangles} üçgen). Artık iskeletlendirebilirsin.`);
+    setStatusPill('Hazır', 'done');
+    await refreshGallery(data.asset_id);
+  } catch (err) {
+    appendLog(`HATA: ${err.message}`);
+    setStatusPill('Hata', 'error');
+  }
+}
+
+const glbInput = el('file-glb-upload');
+const glbZone = el('glb-drop-zone');
+glbInput.addEventListener('change', (e) => uploadExistingGLB(e.target.files[0]));
+glbZone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  glbZone.classList.add('border-sky-400');
+});
+glbZone.addEventListener('dragleave', () => glbZone.classList.remove('border-sky-400'));
+glbZone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  glbZone.classList.remove('border-sky-400');
+  if (e.dataTransfer.files.length) uploadExistingGLB(e.dataTransfer.files[0]);
+});
+
+// Lightbox zoom for OpenCV diagnostic images
+const lightbox = el('lightbox');
+const lightboxImg = el('lightbox-img');
+const lightboxTitle = el('lightbox-title');
+for (const [id, title] of [
+  ['img-preflight', 'OpenCV Pre-Flight: Üst = Önce (Ham), Alt = Sonra (Hizalı Cetvel)'],
+  ['img-heatmap', 'OpenCV Auto-QA Fark Isı Haritası (Yeşil: Eşleşti, Kırmızı: Taşma, Mavi: Eksik)'],
+  ['img-review', '12 Açılı Geometri & Y-Kesit İncelemesi'],
+]) {
+  el(id).addEventListener('click', () => {
+    lightboxImg.src = el(id).src;
+    lightboxTitle.textContent = title;
+    lightbox.classList.remove('hidden');
+  });
+}
+lightbox.addEventListener('click', () => lightbox.classList.add('hidden'));
+
+fetchStatus();
+refreshGallery();

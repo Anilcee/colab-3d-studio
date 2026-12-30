@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.studio3d_workspace/
+*.pt
+*.part
+
+# Local personal experiments & sample assets (keep repo clean)
+colab_3d/
+PatikaMV/
+opencv_modifier.txt
+

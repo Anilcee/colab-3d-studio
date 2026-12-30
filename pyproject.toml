@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "studio3d"
+version = "0.1.0"
+description = "Open-source Colab-first 3D Model Generation, OpenCV Auto-QA, Auto-Rigging & Three.js Web Studio"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "opencv-python-headless>=4.10.0",
+    "trimesh>=4.4.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+studio3d-server = "studio3d.server:main"
+studio3d-cli = "skills.studio3d.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["studio3d*", "skills*"]
+
+[tool.setuptools.package-data]
+studio3d = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

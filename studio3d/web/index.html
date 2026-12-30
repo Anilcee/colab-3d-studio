@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="tr" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab 3D Studio — Open Source 3D Gen &amp; Auto-Rig</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    .drop-slot { transition: all 0.15s ease; }
+    .drop-slot:hover { border-color: #38bdf8; background: rgba(56, 189, 248, 0.06); }
+    .drop-slot.filled { border-color: #10b981; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 h-screen flex flex-col overflow-hidden select-none">
+
+  <!-- Top Studio Header -->
+  <header class="h-12 bg-slate-900/90 border-b border-slate-800 px-4 flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-3">
+      <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center font-bold text-xs shadow">3D</div>
+      <span class="font-semibold tracking-tight text-sm">Colab 3D Studio</span>
+      <span id="mode-badge" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">Bağlanıyor...</span>
+    </div>
+    <div class="flex items-center gap-3 text-xs text-slate-400">
+      <span id="gpu-label">GPU: —</span>
+      <button id="btn-refresh" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Galeriyi Yenile</button>
+    </div>
+  </header>
+
+  <!-- Main 3-Pane Studio -->
+  <main class="flex-1 flex min-h-0">
+
+    <!-- LEFT PANE: Upload & Generation / Rigging Controls -->
+    <aside class="w-80 bg-slate-900/70 border-r border-slate-800 p-3.5 flex flex-col gap-3.5 overflow-y-auto shrink-0">
+
+      <div>
+        <div class="flex items-center justify-between mb-1.5">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">1. Görsel Girdileri (A-Pose)</h2>
+          <span class="text-[10px] text-sky-400">Ön + Sağ + Arka önerilir</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2" id="upload-grid">
+          <label class="drop-slot relative h-24 rounded-lg border border-dashed border-slate-700 bg-slate-900 flex flex-col items-center justify-center cursor-pointer overflow-hidden" data-slot="front">
+            <input type="file" accept="image/*" class="hidden" id="file-front" />
+            <img class="preview hidden absolute inset-0 w-full h-full object-contain bg-slate-950/80" />
+            <span class="slot-label text-xs font-medium text-slate-300 z-10 bg-slate-950/60 px-1.5 py-0.5 rounded">Ön (0°) *</span>
+          </label>
+          <label class="drop-slot relative h-24 rounded-lg border border-dashed border-slate-700 bg-slate-900 flex flex-col items-center justify-center cursor-pointer overflow-hidden" data-slot="right">
+            <input type="file" accept="image/*" class="hidden" id="file-right" />
+            <img class="preview hidden absolute inset-0 w-full h-full object-contain bg-slate-950/80" />
+            <span class="slot-label text-xs font-medium text-slate-400 z-10 bg-slate-950/60 px-1.5 py-0.5 rounded">Sağ (90°)</span>
+          </label>
+          <label class="drop-slot relative h-24 rounded-lg border border-dashed border-slate-700 bg-slate-900 flex flex-col items-center justify-center cursor-pointer overflow-hidden" data-slot="back">
+            <input type="file" accept="image/*" class="hidden" id="file-back" />
+            <img class="preview hidden absolute inset-0 w-full h-full object-contain bg-slate-950/80" />
+            <span class="slot-label text-xs font-medium text-slate-400 z-10 bg-slate-950/60 px-1.5 py-0.5 rounded">Arka (180°)</span>
+          </label>
+          <label class="drop-slot relative h-24 rounded-lg border border-dashed border-slate-700 bg-slate-900 flex flex-col items-center justify-center cursor-pointer overflow-hidden" data-slot="left">
+            <input type="file" accept="image/*" class="hidden" id="file-left" />
+            <img class="preview hidden absolute inset-0 w-full h-full object-contain bg-slate-950/80" />
+            <span class="slot-label text-xs font-medium text-slate-400 z-10 bg-slate-950/60 px-1.5 py-0.5 rounded">Sol (270°)</span>
+          </label>
+        </div>
+        <button id="btn-preflight" class="mt-2 w-full py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300">
+          OpenCV Hizalamayı Kontrol Et
+        </button>
+      </div>
+
+      <!-- Generation Settings -->
+      <div class="space-y-2.5 border-t border-slate-800 pt-3">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">2. 3D Üretim Ayarları</h2>
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">Karakter / Model Adı</label>
+          <input id="inp-name" type="text" value="mezarci" class="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs focus:outline-none focus:border-sky-500" />
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Motor</label>
+            <select id="sel-engine" class="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs">
+              <option value="pixal3d_mv" selected>Pixal3D MV</option>
+              <option value="pixal3d">Pixal3D (Tekli)</option>
+              <option value="trellis2">TRELLIS.2</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Profil</label>
+            <select id="sel-profile" class="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs">
+              <option value="Boss" selected>Boss (20k / 2K)</option>
+              <option value="Kahraman">Kahraman (16k / 2K)</option>
+              <option value="Elit">Elit (9k / 1K)</option>
+              <option value="Dusman">Düşman (5k / 1K)</option>
+              <option value="Dekor">Dekor (1.5k / 512)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Kalite</label>
+            <select id="sel-quality" class="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs">
+              <option value="balanced" selected>Dengeli (1024)</option>
+              <option value="high">Yüksek (1536 / A100)</option>
+              <option value="low_vram">Düşük VRAM</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">Tohum (Seed)</label>
+            <input id="inp-seed" type="number" value="42" class="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs" />
+          </div>
+        </div>
+        <div class="flex items-center justify-between text-xs pt-0.5">
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input id="chk-align" type="checkbox" checked class="accent-sky-500" />
+            <span>OpenCV Oto-Hizala</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input id="chk-matte" type="checkbox" checked class="accent-sky-500" />
+            <span>Mat Yüzey</span>
+          </label>
+        </div>
+        <button id="btn-generate" class="w-full py-2 rounded-lg text-xs font-semibold bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white shadow-lg shadow-sky-900/30">
+          3D Model Üret (GLB)
+        </button>
+      </div>
+
+      <!-- Auto-Rigging Section -->
+      <div class="space-y-2 border-t border-slate-800 pt-3">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">3. İskeletlendirme (Auto-Rig)</h2>
+        <label id="glb-drop-zone" class="drop-slot w-full py-2 px-2.5 rounded-lg border border-dashed border-slate-700 bg-slate-950 flex items-center justify-center gap-2 cursor-pointer text-xs text-sky-300 hover:border-sky-400">
+          <input type="file" accept=".glb" class="hidden" id="file-glb-upload" />
+          <span>+ Hazır .GLB Model Yükle</span>
+        </label>
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">Rig Motoru</label>
+          <select id="sel-rig-engine" class="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs">
+            <option value="make_it_animatable" selected>Make-It-Animatable (Mixamo, &lt;1 sn)</option>
+            <option value="skintokens">SkinTokens (VAST AI Genel Rig)</option>
+          </select>
+        </div>
+        <button id="btn-rig" disabled class="w-full py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white">
+          Seçili Modeli İskeletlendir
+        </button>
+      </div>
+
+      <!-- Live Log Console -->
+      <div class="flex-1 flex flex-col min-h-[120px] border-t border-slate-800 pt-2">
+        <div class="flex items-center justify-between mb-1">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Canlı Günlük</span>
+          <span id="job-status-pill" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Hazır</span>
+        </div>
+        <pre id="log-console" class="flex-1 bg-slate-950 border border-slate-800 rounded p-2 text-[10px] font-mono text-slate-300 overflow-y-auto whitespace-pre-wrap"></pre>
+      </div>
+    </aside>
+
+    <!-- CENTER PANE: Interactive Three.js 3D Viewport -->
+    <section class="flex-1 relative bg-gradient-to-b from-slate-900 to-slate-950 flex flex-col min-w-0">
+      <div id="viewport" class="flex-1 w-full h-full relative"></div>
+
+      <!-- Top-Left Viewport HUD -->
+      <div class="absolute top-3 left-3 flex flex-wrap items-center gap-2 pointer-events-none">
+        <div class="bg-slate-900/80 backdrop-blur border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs flex items-center gap-3 pointer-events-auto">
+          <span id="hud-name" class="font-semibold text-slate-100">Model seçilmedi</span>
+          <span id="hud-tris" class="text-slate-400">0 üçgen</span>
+          <span id="hud-bones" class="text-emerald-400 hidden">0 kemik</span>
+        </div>
+      </div>
+
+      <!-- Top-Right Viewport Controls -->
+      <div class="absolute top-3 right-3 flex items-center gap-1.5">
+        <button id="tog-wire" class="px-2.5 py-1.5 rounded-lg text-xs bg-slate-900/85 hover:bg-slate-800 border border-slate-700 text-slate-300">Wireframe</button>
+        <button id="tog-skel" class="px-2.5 py-1.5 rounded-lg text-xs bg-slate-900/85 hover:bg-slate-800 border border-slate-700 text-slate-300">İskelet</button>
+        <button id="tog-grid" class="px-2.5 py-1.5 rounded-lg text-xs bg-sky-600/80 border border-sky-500 text-white">Izgara</button>
+        <a id="btn-download-glb" href="#" download class="hidden px-2.5 py-1.5 rounded-lg text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-medium">GLB İndir</a>
+      </div>
+
+      <!-- Bottom Animation Test Bar (Visible when rigged) -->
+      <div id="anim-bar" class="hidden absolute bottom-4 left-1/2 -translate-x-1/2 bg-slate-900/90 backdrop-blur border border-slate-700 rounded-xl px-3 py-2 flex items-center gap-2 shadow-2xl whitespace-nowrap">
+        <span class="text-[11px] font-semibold text-emerald-400 pr-1">Test Animasyonu:</span>
+        <button data-anim="rest" class="anim-btn px-2.5 py-1 rounded text-xs bg-sky-600 text-white whitespace-nowrap">A-Pose</button>
+        <button data-anim="idle" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Idle</button>
+        <button data-anim="walk" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Walk</button>
+        <button data-anim="run" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Run</button>
+        <button data-anim="jump" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Jump</button>
+        <button data-anim="wave" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Wave</button>
+      </div>
+    </section>
+
+    <!-- RIGHT PANE: OpenCV QA Diagnostics & Asset Gallery -->
+    <aside class="w-80 bg-slate-900/70 border-l border-slate-800 p-3.5 flex flex-col gap-3.5 overflow-y-auto shrink-0">
+      <div>
+        <div class="flex items-center justify-between mb-1.5">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">OpenCV Görsel Denetim</h2>
+          <span id="qa-score-badge" class="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-slate-400">—</span>
+        </div>
+
+        <!-- Clean 3-tab selector so images don't pile up unreadably -->
+        <div class="grid grid-cols-3 gap-1 mb-2">
+          <button data-qatab="preflight" class="qa-tab px-2 py-1 rounded text-[11px] font-medium bg-sky-600 text-white">1. Hizalama</button>
+          <button data-qatab="heatmap" class="qa-tab px-2 py-1 rounded text-[11px] font-medium bg-slate-800 text-slate-300 hover:bg-slate-700">2. Benzerlik</button>
+          <button data-qatab="review" class="qa-tab px-2 py-1 rounded text-[11px] font-medium bg-slate-800 text-slate-300 hover:bg-slate-700">3. 12 Açı</button>
+        </div>
+
+        <div id="qa-box" class="bg-slate-950 border border-slate-800 rounded-lg p-2.5 space-y-2 text-[11px] text-slate-400">
+          <p id="qa-placeholder">Görsel yükleyip "OpenCV Hizalamayı Kontrol Et" veya "3D Model Üret" butonuna bas.</p>
+
+          <!-- Tab 1: Pre-Flight Alignment -->
+          <div id="pane-preflight" class="space-y-2">
+            <div id="qa-metrics" class="hidden bg-slate-900 border border-slate-800 rounded p-2 text-[11px] space-y-1 text-slate-200"></div>
+            <img id="img-preflight" title="Büyütmek için tıkla" class="hidden w-full rounded border border-slate-800 cursor-zoom-in hover:border-sky-400" alt="OpenCV Pre-flight" />
+          </div>
+
+          <!-- Tab 2: Diff Heatmap with plain Turkish color legend -->
+          <div id="pane-heatmap" class="hidden space-y-2">
+            <div id="heatmap-legend" class="hidden bg-slate-900 border border-slate-800 rounded p-2 text-[10px] space-y-1 text-slate-200">
+              <div class="font-semibold text-slate-100">Çizim ile 3D Model Karşılaştırması</div>
+              <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span><span><b>Yeşil:</b> Çizimle birebir uyuşan yerler</span></div>
+              <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-blue-500 inline-block"></span><span><b>Mavi:</b> Çizimde var, 3D modelde eksik</span></div>
+              <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block"></span><span><b>Kırmızı:</b> Çizimde yok, 3D modelde taşmış</span></div>
+            </div>
+            <img id="img-heatmap" title="Büyütmek için tıkla" class="hidden w-full rounded border border-slate-800 cursor-zoom-in hover:border-sky-400" alt="OpenCV QA Heatmap" />
+          </div>
+
+          <!-- Tab 3: 12-Angle Orthographic Review -->
+          <div id="pane-review" class="hidden space-y-2">
+            <div id="review-legend" class="hidden text-[10px] text-slate-400">Üst 3 satır: 12 açıdan dokusuz geometri. Alt satır: Yükseklik kesitleri (iki ayrı halka = iki ayak ayrık).</div>
+            <img id="img-review" title="Büyütmek için tıkla" class="hidden w-full rounded border border-slate-800 cursor-zoom-in hover:border-sky-400" alt="12-Angle Review" />
+          </div>
+
+          <ul id="qa-warnings" class="list-disc pl-4 text-amber-400 space-y-0.5"></ul>
+        </div>
+      </div>
+
+      <div class="flex-1 flex flex-col min-h-0 border-t border-slate-800 pt-3">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Model Galerisi</h2>
+        <div id="gallery-list" class="space-y-2 overflow-y-auto pr-1"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Fullscreen Zoom Lightbox for OpenCV Diagnostics -->
+  <div id="lightbox" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 cursor-zoom-out">
+    <div class="text-xs text-slate-300 mb-2 flex items-center gap-4">
+      <span id="lightbox-title" class="font-semibold"></span>
+      <span class="text-slate-400">(Kapatmak için herhangi bir yere tıkla)</span>
+    </div>
+    <img id="lightbox-img" class="max-w-full max-h-[88vh] rounded-lg border border-slate-700 shadow-2xl" />
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
