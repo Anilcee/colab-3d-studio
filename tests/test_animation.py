@@ -7,29 +7,75 @@ from fastapi.testclient import TestClient
 from studio3d.humanoid_map import map_humanoid, role
 from studio3d.mesh_ops import _read_binary, bake_demo_glb, build_demo_humanoid_glb, inspect_glb
 from studio3d.server import create_app
-from studio3d.workers.animation_worker import (bind_alignment, clean_head_weights,
-                                               ground_hip_z_shift, is_airborne_clip,
-                                               local_rotations, rigid_armor_weights)
+from studio3d.workers.animation_worker import (bind_alignment, classify_clip,
+                                               clean_head_weights, local_rotations,
+                                               normalize_clip_name, rigid_armor_weights,
+                                               rotation_excursion, sample_times,
+                                               smooth_cyclic, stabilize_hips)
 
 
-def test_walk_grounding_prevents_floating_and_sinking():
-    rest_low = -0.3919  # Granit centered-origin ToeBase Z
-    assert not is_airborne_clip("Walk")
-    assert not is_airborne_clip("walk")
-    assert not is_airborne_clip("Idle")
-    assert not is_airborne_clip("Run")
-    assert is_airborne_clip("Jump")
-    assert is_airborne_clip("fall_loop")
+def test_two_pass_hip_stabilization_eliminates_walk_jitter():
+    # 31-frame closed walk cycle with mild vertical bob + forward root drift + high-freq noise
+    t = np.linspace(0.0, 2.0 * np.pi, 31)
+    hips = np.column_stack([
+        0.02 * np.sin(t),
+        np.linspace(0.0, 1.2, 31),  # unwanted forward root drift
+        0.50 + 0.04 * np.sin(2 * t) + 0.015 * np.sin(14 * t),
+    ])
+    # Ankle heads hovering near -0.35 (centered-origin model); swinging foot dips/lifts
+    left_z = -0.35 + 0.06 * np.maximum(0.0, np.sin(t))
+    right_z = -0.35 + 0.06 * np.maximum(0.0, -np.sin(t))
+    stable = stabilize_hips(hips, left_z, right_z, -0.38, -0.38, "walk")
 
-    # Grounded Walk: whether the animated foot drifts above or below rest_low,
-    # z_shift pulls/pushes it directly back to rest_low (zero floating or sinking).
-    for animated_low in (-0.52, -0.3919, -0.15, 0.25):
-        shift = ground_hip_z_shift(animated_low, rest_low, airborne=False)
-        assert np.isclose(animated_low + shift, rest_low)
+    # Forward root drift removed (in-place loop closed)
+    assert np.allclose(stable[0, :2], stable[-1, :2], atol=1e-6)
+    # Loop vertical seam closed cleanly
+    assert np.isclose(stable[0, 2], stable[-1, 2], atol=1e-6)
+    # High-frequency vertical acceleration drastically reduced vs raw noisy signal
+    raw_acc = np.max(np.abs(np.diff(hips[:, 2], n=2)))
+    stable_acc = np.max(np.abs(np.diff(stable[:, 2], n=2)))
+    assert stable_acc < raw_acc * 0.25
 
-    # Airborne Jump: prevents sinking below rest_low, preserves upward jump arc.
-    assert np.isclose(ground_hip_z_shift(-0.50, rest_low, airborne=True), rest_low - (-0.50))
-    assert ground_hip_z_shift(-0.10, rest_low, airborne=True) == 0.0
+    # Airborne Jump preserves full vertical jump arc; Death anchors only frame 0
+    jump_hips = np.column_stack([np.zeros(11), np.zeros(11), 0.5 + 0.4 * np.sin(np.linspace(0, np.pi, 11))])
+    jump_out = stabilize_hips(jump_hips, np.full(11, -0.38), np.full(11, -0.38), -0.38, -0.38, "airborne")
+    assert np.isclose(np.ptp(jump_out[:, 2]), np.ptp(jump_hips[:, 2]), atol=1e-6)
+
+    death_hips = np.column_stack([np.zeros(11), np.zeros(11), np.linspace(0.5, 0.05, 11)])
+    death_out = stabilize_hips(death_hips, np.linspace(-0.38, -0.30, 11), np.linspace(-0.38, -0.30, 11),
+                               -0.38, -0.38, "death")
+    assert np.isclose(death_out[0, 2], 0.5, atol=1e-6)
+    assert np.isclose(death_out[-1, 2], 0.05, atol=1e-6)
+
+
+def test_clip_filtering_sampling_and_rigify_bones():
+    assert normalize_clip_name("Armature|Walk.001") == "walk"
+    assert classify_clip("Walk_Loop") == "walk"
+    assert classify_clip("Death01") == "death"
+    assert classify_clip("Jump_Start") == "airborne"
+    assert classify_clip("Crouch_Fwd_Loop") == "crouch"
+    assert classify_clip("Sword_Attack") == "action"
+
+    # Floating-point duration 30.000002 -> 31 evenly spaced samples (no ceil hitch)
+    times = sample_times(0.0, 30.000002)
+    assert len(times) == 31 and np.allclose(np.diff(times), np.diff(times)[0])
+    assert sample_times(5.0, 5.0) is None
+
+    # Static clip has 0 excursion; moving clip exceeds threshold
+    static_q = np.tile([1.0, 0.0, 0.0, 0.0], (10, 1))
+    assert rotation_excursion(static_q) == 0.0
+    moving_q = np.array([[1.0, 0.0, 0.0, 0.0], [np.cos(0.2), np.sin(0.2), 0.0, 0.0]])
+    assert np.isclose(rotation_excursion(moving_q), 0.4, atol=1e-6)
+
+    # Quaternius Rigify DEF-* bones map cleanly
+    rigify = ["DEF-hips", "DEF-spine.001", "DEF-spine.002", "DEF-spine.003", "DEF-neck", "DEF-head",
+              "DEF-shoulder.L", "DEF-upper_arm.L", "DEF-forearm.L", "DEF-hand.L",
+              "DEF-thigh.L", "DEF-shin.L", "DEF-foot.L", "DEF-toe.L"]
+    assert [role(b) for b in rigify] == [
+        "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
+        "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+        "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
+    ]
 
 
 def test_rigid_armor_weights():
@@ -291,11 +337,15 @@ def test_animate_worker_reuses_rig_and_cached_downloads(tmp_path, monkeypatch):
     custom = tmp_path / "UAL1_Standard.glb"
     for source in (None, None, custom):
         env.run_animate_worker(paths, tmp_path / "rig.glb", tmp_path / "output.glb", source)
-    assert set(json.loads(calls[0][-1])) == {"target", "sources", "output"}
+    assert set(json.loads(calls[0][-1])) == {"target", "sources", "output", "curated"}
     assert len(calls) == 3 and all(cmd[0] == str(py) for cmd in calls)
-    assert downloads == [f"https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/{n}.glb"
-                         for n in ("Soldier", "Xbot")]
+    assert downloads == [
+        "https://raw.githubusercontent.com/J-Ponzo/gltf-universal-animation-library/main/glTF/AnimationLibrary_Godot_Standard.gltf",
+        "https://raw.githubusercontent.com/J-Ponzo/gltf-universal-animation-library/main/glTF/AnimationLibrary_Godot_Standard.bin",
+    ]
     assert json.loads(calls[0][-1]) == json.loads(calls[1][-1])
+    assert json.loads(calls[0][-1])["curated"] is True
     for name in json.loads(calls[0][-1])["sources"]:
-        assert Path(name).parent == paths.models / "Animations"
+        assert Path(name).parent == paths.models / "Animations" / "quaternius_v1"
     assert json.loads(calls[2][-1])["sources"] == [str(custom)]
+    assert json.loads(calls[2][-1])["curated"] is False

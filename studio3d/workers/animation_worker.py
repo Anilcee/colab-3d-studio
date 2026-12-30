@@ -1,11 +1,11 @@
 """Bake GLB actions in the already installed rig interpreter."""
+import importlib.util
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import sys
-
-import importlib.util
 
 import numpy as np
 
@@ -171,24 +171,137 @@ def local_rotations(motion, facing, corrections, ancestors, axes):
     return local
 
 
-AIRBORNE_KEYWORDS = ("jump", "fall", "fly", "hop", "leap", "air")
+REFERENCE_CLIPS = frozenset({
+    "tpose", "atpose", "apose", "bindpose", "restpose", "referencepose",
+})
+XBOT_OVERLAYS = frozenset({
+    "agree", "headshake", "sadpose", "sneakpose",
+})
+CURATED_QUATERNIUS_CLIPS = {
+    "idleloop": "Idle",
+    "walkloop": "Walk",
+    "jogfwdloop": "Jog",
+    "sprintloop": "Sprint",
+    "jumpstart": "Jump_Start",
+    "jumploop": "Jump_Loop",
+    "jumpland": "Jump_Land",
+    "roll": "Roll",
+    "crouchidleloop": "Crouch_Idle",
+    "crouchfwdloop": "Crouch_Walk",
+    "swordidle": "Sword_Idle",
+    "swordattack": "Sword_Attack",
+    "punchjab": "Punch_Jab",
+    "punchcross": "Punch_Cross",
+    "spellsimpleidleloop": "Spell_Idle",
+    "spellsimpleshoot": "Spell_Shoot",
+    "hitchest": "Hit_Chest",
+    "death01": "Death",
+    "interact": "Interact",
+    "danceloop": "Dance",
+}
+DISPLAY_NAMES = {
+    "idle": "Idle",
+    "walk": "Walk",
+    "run": "Run",
+    "sprint": "Sprint",
+    "jump": "Jump",
+}
+BOB_STRENGTH = {
+    "idle": 0.80,
+    "walk": 0.50,
+    "run": 0.70,
+    "crouch": 0.60,
+}
 
 
-def is_airborne_clip(name):
-    lower = (name or "").lower()
-    return any(keyword in lower for keyword in AIRBORNE_KEYWORDS)
+def normalize_clip_name(name):
+    text = (name or "").strip().rsplit("|", 1)[-1]
+    text = re.sub(r"\.\d{3}$", "", text)
+    return re.sub(r"[^a-z0-9]+", "", text.casefold())
 
 
-def ground_hip_z_shift(low, rest_low, airborne=False):
-    """Return world-Z hip shift to keep feet planted at rest_low (or above it for jumps)."""
-    delta = rest_low - low
-    return max(0.0, delta) if airborne else delta
+def classify_clip(name):
+    key = normalize_clip_name(name)
+    if any(token in key for token in ("death", "die", "knockdown")):
+        return "death"
+    if any(token in key for token in ("jump", "fall", "fly", "leap")):
+        return "airborne"
+    if "crouch" in key:
+        return "crouch"
+    if any(token in key for token in ("walk", "sneak", "strafe")):
+        return "walk"
+    if any(token in key for token in ("run", "jog", "sprint")):
+        return "run"
+    if "idle" in key:
+        return "idle"
+    return "action"
 
 
-def bake(src, dst, scene):
+def sample_times(start, end):
+    duration = float(end - start)
+    if not math.isfinite(duration) or duration <= 1e-5:
+        return None
+    count = max(1, int(round(duration)))
+    return np.linspace(float(start), float(end), count + 1, dtype=np.float64)
+
+
+def smooth_cyclic(values):
+    arr = np.asarray(values, dtype=np.float64)
+    if len(arr) < 4:
+        return arr.copy()
+    unique = arr[:-1]
+    kernel = np.array([1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0], dtype=np.float64) / 64.0
+    smoothed = sum(w * np.roll(unique, offset) for offset, w in zip(range(-3, 4), kernel))
+    return np.concatenate([smoothed, smoothed[:1]])
+
+
+def rotation_excursion(quaternions):
+    q = np.asarray(quaternions, dtype=np.float64)
+    if len(q) < 2:
+        return 0.0
+    q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    dots = np.abs(q @ q[0])
+    angles = 2.0 * np.arccos(np.clip(dots, 0.0, 1.0))
+    return float(np.max(angles))
+
+
+def stabilize_hips(hip_positions, left_ankle_z, right_ankle_z, rest_left_z, rest_right_z, clip_kind):
+    """Two-pass hip stabilization: smooth source hip Z + single constant clip ground offset."""
+    pos = np.asarray(hip_positions, dtype=np.float64).copy()
+    if len(pos) == 0:
+        return pos
+    orig_z = pos[:, 2].copy()
+    if clip_kind in BOB_STRENGTH:
+        if len(pos) >= 2:
+            u = np.linspace(0.0, 1.0, len(pos), dtype=np.float64)
+            drift = pos[-1, :2] - pos[0, :2]
+            pos[:, :2] -= u[:, None] * drift
+        smooth_z = smooth_cyclic(orig_z)
+        center = float(np.mean(smooth_z))
+        pos[:, 2] = center + BOB_STRENGTH[clip_kind] * (smooth_z - center)
+
+    adj_z = pos[:, 2] - orig_z
+    deltas = []
+    if left_ankle_z is not None and rest_left_z is not None:
+        deltas.append(np.asarray(left_ankle_z, dtype=np.float64) + adj_z - float(rest_left_z))
+    if right_ankle_z is not None and rest_right_z is not None:
+        deltas.append(np.asarray(right_ankle_z, dtype=np.float64) + adj_z - float(rest_right_z))
+    if deltas:
+        support = deltas[0] if len(deltas) == 1 else np.minimum(deltas[0], deltas[1])
+        if clip_kind == "death":
+            ground_offset = -float(support[0])
+        else:
+            ground_offset = -float(np.quantile(support, 0.05))
+        pos[:, 2] += ground_offset
+    return pos
+
+
+def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False):
     import bpy
     from mathutils import Matrix, Quaternion, Vector
 
+    if accepted_names is None:
+        accepted_names = set()
     sm, sr, sl = skeleton(src)
     dm, dr, dl = skeleton(dst)
     ratio = dl / max(sl, 1e-6)
@@ -201,8 +314,6 @@ def bake(src, dst, scene):
     roles = {dm[k]: k for k in matched}
     print("Retarget: " + ", ".join(
         f"{k}: {sm[k]} -> {dm[k]}" for k in sorted(matched)), flush=True)
-    # Compare motion at the nearest shared ancestor, including any skipped links.
-    # Express the resulting world-axis delta in the target's rest axes.
     ancestors = {}
     axes = {}
     for key in matched:
@@ -213,10 +324,10 @@ def bake(src, dst, scene):
     rest_inverse = {k: sr[k].to_quaternion().inverted() for k in matched}
 
     bones = sorted(dst.pose.bones, key=lambda b: len(b.parent_recursive))
-    feet = [dst.pose.bones[dm[s + part]] for s in ("Left", "Right")
-            for part in ("Foot", "ToeBase") if s + part in dm]
-    rest_low = min(((dst.matrix_world @ b.bone.matrix_local @ Vector((0, y, 0))).z
-                    for b in feet for y in (0, b.bone.length)), default=0.0)
+    left_foot = dst.pose.bones[dm["LeftFoot"]] if "LeftFoot" in dm else None
+    right_foot = dst.pose.bones[dm["RightFoot"]] if "RightFoot" in dm else None
+    rest_left_z = float((dst.matrix_world @ left_foot.bone.matrix_local).translation.z) if left_foot else None
+    rest_right_z = float((dst.matrix_world @ right_foot.bone.matrix_local).translation.z) if right_foot else None
     hips = dst.pose.bones[dm["Hips"]]
     data = src.animation_data
     if not data:
@@ -228,26 +339,56 @@ def bake(src, dst, scene):
     data.use_nla = False
     out = dst.animation_data_create()
     out.use_nla = False
+    source_lower = source_name.lower()
+    is_quaternius = "animationlibrary_godot_standard" in source_lower or "ual1" in source_lower
+    is_xbot = "xbot" in source_lower
+    accepted_count = 0
+
     for name, action, slot in clips:
+        raw_key = normalize_clip_name(name)
+        if raw_key in REFERENCE_CLIPS:
+            print(f"Atlandı (referans poz): {name}", flush=True)
+            continue
+        if is_xbot and raw_key in XBOT_OVERLAYS:
+            print(f"Atlandı (additive overlay): {name}", flush=True)
+            continue
+        if curated and is_quaternius:
+            if raw_key not in CURATED_QUATERNIUS_CLIPS:
+                continue
+            display_name = CURATED_QUATERNIUS_CLIPS[raw_key]
+        else:
+            display_name = DISPLAY_NAMES.get(raw_key, name)
+        canon_key = normalize_clip_name(display_name)
+        if canon_key in accepted_names:
+            print(f"Atlandı (tekrar): {name}", flush=True)
+            continue
+
         data.action = action
         if slot:
             data.action_slot = slot
         action.name = "source_" + name
-        result = bpy.data.actions.new(name)
-        out.action = result
-        previous = {}
         start, end = action.frame_range
-        count = math.ceil(end - start)
-        print(f"{result.name}: {count + 1} frames @30 fps")
-        for frame in range(count + 1):
-            t = min(start + frame, end)
-            scene.frame_set(math.floor(t), subframe=t % 1)
-            # Solve parent first; convert_local_to_pose handles unmapped intermediate bones.
+        times = sample_times(start, end)
+        if times is None:
+            print(f"Atlandı (geçersiz süre): {name}", flush=True)
+            continue
+
+        # Pass A: sample entire clip into memory (rotations, world hip pos, ankle heads)
+        previous = {}
+        frame_quats = []
+        hip_world = []
+        left_ankle_z = [] if left_foot else None
+        right_ankle_z = [] if right_foot else None
+        rot_tracks = {k: [] for k in matched}
+        for t in times:
+            scene.frame_set(math.floor(t), subframe=float(t - math.floor(t)))
             samples = {k: src.matrix_world @ src.pose.bones[sm[k]].matrix for k in matched}
             motion = {k: np.array((samples[k].to_quaternion() @ rest_inverse[k]).to_matrix())
                       for k in matched}
             rotations = local_rotations(motion, facing, corrections, ancestors, axes)
             poses = {}
+            q_map = {}
+            cur_hip = dr["Hips"].translation.copy()
             for bone in bones:
                 args = {}
                 if bone.parent:
@@ -259,7 +400,6 @@ def bake(src, dst, scene):
                 location = Vector((0, 0, 0))
                 if key:
                     q = Matrix(rotations[key].tolist()).to_quaternion().normalized()
-                    # Prevent face/jaw shear: when Neck exists, rotate the unified head at Neck and keep Head rigid.
                     damp = UNIVERSAL_DAMPING.get(key)
                     if key == "Head" and "Neck" not in matched:
                         damp = 0.45
@@ -268,47 +408,76 @@ def bake(src, dst, scene):
                     if key in previous and previous[key].dot(q) < 0:
                         q.negate()
                     previous[key] = q
+                    q_map[key] = q
+                    rot_tracks[key].append((q.w, q.x, q.y, q.z))
                     if bone == hips:
-                        pos = dr[key].translation + ratio * (
+                        cur_hip = dr[key].translation + ratio * (
                             facing_rotation @ (samples[key].translation - sr[key].translation))
                         pose = bone.bone.convert_local_to_pose(Matrix.Identity(4), local, **args)
-                        pose.translation = inverse @ pos
+                        pose.translation = inverse @ cur_hip
                         location = bone.bone.convert_local_to_pose(
                             pose, local, invert=True, **args).translation
+                strict_basis = Matrix.LocRotScale(location, q, (1, 1, 1))
+                poses[bone.name] = bone.bone.convert_local_to_pose(strict_basis, local, **args)
+            frame_quats.append(q_map)
+            hip_world.append((cur_hip.x, cur_hip.y, cur_hip.z))
+            if left_foot:
+                left_ankle_z.append(float((dst.matrix_world @ poses[left_foot.name]).translation.z))
+            if right_foot:
+                right_ankle_z.append(float((dst.matrix_world @ poses[right_foot.name]).translation.z))
 
+        # Pass B: stabilize hips + validate post-damping motion before committing action
+        clip_kind = classify_clip(display_name)
+        stable_hips = stabilize_hips(
+            hip_world, left_ankle_z, right_ankle_z, rest_left_z, rest_right_z, clip_kind
+        )
+        max_angle = max((rotation_excursion(track) for track in rot_tracks.values() if track), default=0.0)
+        hip_motion = float(np.max(np.linalg.norm(stable_hips - stable_hips[0], axis=1))) / max(dl, 1e-6)
+        if max_angle < math.radians(0.75) and hip_motion < 0.0025:
+            print(f"Atlandı (hareket yok): {name}", flush=True)
+            continue
+
+        result = bpy.data.actions.new(display_name)
+        out.action = result
+        print(f"{result.name}: {len(times)} frames @30 fps ({clip_kind})", flush=True)
+        for frame, (q_map, target_hip) in enumerate(zip(frame_quats, stable_hips)):
+            poses = {}
+            for bone in bones:
+                args = {}
+                if bone.parent:
+                    args = dict(parent_matrix=poses[bone.parent.name],
+                                parent_matrix_local=bone.parent.bone.matrix_local)
+                local = bone.bone.matrix_local
+                key = roles.get(bone.name)
+                q = q_map[key] if key else Quaternion()
+                location = Vector((0, 0, 0))
+                if bone == hips:
+                    pose = bone.bone.convert_local_to_pose(Matrix.Identity(4), local, **args)
+                    pose.translation = inverse @ Vector(target_hip.tolist())
+                    location = bone.bone.convert_local_to_pose(
+                        pose, local, invert=True, **args).translation
                 bone.location = location
                 bone.scale = (1, 1, 1)
                 bone.rotation_mode = 'QUATERNION'
                 bone.rotation_quaternion = q
                 if key:
                     bone.keyframe_insert("rotation_quaternion", frame=frame)
+                if bone == hips:
+                    bone.keyframe_insert("location", frame=frame)
                 strict_basis = Matrix.LocRotScale(location, q, bone.scale)
                 poses[bone.name] = bone.bone.convert_local_to_pose(strict_basis, local, **args)
 
-            if feet:
-                low = min((dst.matrix_world @ poses[b.name] @ Vector((0, y, 0))).z
-                          for b in feet for y in (0, b.bone.length))
-                z_shift = ground_hip_z_shift(low, rest_low, airborne=is_airborne_clip(name))
-            else:
-                z_shift = 0.0
-            hip_pose = poses[hips.name].copy()
-            hip_pose.translation += inverse.to_3x3() @ Vector((0, 0, z_shift))
-            args = {}
-            if hips.parent:
-                args = dict(parent_matrix=poses[hips.parent.name],
-                            parent_matrix_local=hips.parent.bone.matrix_local)
-            hips.location = hips.bone.convert_local_to_pose(
-                hip_pose, hips.bone.matrix_local, invert=True, **args).translation
-            hips.keyframe_insert("location", frame=frame)
         out.action = None
         track = out.nla_tracks.new()
         track.name = result.name
         track.strips.new(result.name, 0, result)
         track.mute = True
-    return len(clips)
+        accepted_names.add(canon_key)
+        accepted_count += 1
+    return accepted_count
 
 
-def main(target, sources, output):
+def main(target, sources, output, curated=False):
     import bpy
     from mathutils import Matrix
 
@@ -327,18 +496,24 @@ def main(target, sources, output):
     mapping, _, _ = skeleton(dst)
     prepare_weights(objects, dst, mapping)
     baked = 0
+    accepted_names = set()
     for path in sources:
         before = set(bpy.data.actions)
         src, imported = load(path)
         originals = set(bpy.data.actions) - before
-        count = bake(src, dst, scene)
+        count = bake(
+            src, dst, scene,
+            accepted_names=accepted_names,
+            source_name=Path(path).name,
+            curated=curated,
+        )
         baked += count
-        if not count:
-            raise ValueError("Kaynakta klip bulunamadı.")
         for obj in imported:
             bpy.data.objects.remove(obj, do_unlink=True)
         for action in originals:
             bpy.data.actions.remove(action)
+    if baked == 0:
+        raise ValueError("Oynatılabilir animasyon bulunamadı.")
     dst.animation_data.use_nla = True
     for bone in dst.pose.bones:
         bone.matrix_basis = Matrix.Identity(4)

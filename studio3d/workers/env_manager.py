@@ -758,13 +758,35 @@ def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
     else:
         raise RuntimeError("bpy içeren hazır SkinTokens veya MIA rig ortamı bulunamadı.")
 
-    sources = [anim_file] if anim_file else [
-        _download_cached(
-            f"https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/{name}.glb",
-            paths.models / "Animations" / f"{name}.glb", on_log)
-        for name in ("Soldier", "Xbot")
-    ]
+    if anim_file:
+        sources = [anim_file]
+    else:
+        quaternius_dir = paths.models / "Animations" / "quaternius_v1"
+        base_url = "https://raw.githubusercontent.com/J-Ponzo/gltf-universal-animation-library/main/glTF"
+        try:
+            gltf_path = _download_cached(
+                f"{base_url}/AnimationLibrary_Godot_Standard.gltf",
+                quaternius_dir / "AnimationLibrary_Godot_Standard.gltf",
+                on_log,
+            )
+            _download_cached(
+                f"{base_url}/AnimationLibrary_Godot_Standard.bin",
+                quaternius_dir / "AnimationLibrary_Godot_Standard.bin",
+                on_log,
+            )
+            sources = [gltf_path]
+        except Exception as exc:
+            if on_log:
+                on_log(f"Quaternius CC0 kütüphanesi indirilemedi ({exc}); Soldier.glb yedeğine geçiliyor.")
+            sources = [
+                _download_cached(
+                    "https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/Soldier.glb",
+                    paths.models / "Animations" / "Soldier.glb",
+                    on_log,
+                )
+            ]
     payload = dict(target=str(input_glb.resolve()), output=str(output_glb.resolve()),
-                   sources=[str(path.resolve()) for path in sources])
+                   sources=[str(path.resolve()) for path in sources],
+                   curated=anim_file is None)
     script = Path(__file__).resolve().with_name("animation_worker.py")
     _stream_cmd([str(py), "-u", str(script), json.dumps(payload)], env=env, on_log=on_log)

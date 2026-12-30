@@ -7,10 +7,11 @@ import numpy as np
 
 def role(name):
     key = re.sub(r"[^a-z0-9]", "", name.split(":")[-1].lower())
-    key = re.sub(r"^mixamorig\d*", "", key)
+    key = re.sub(r"^(?:mixamorig\d*|def)", "", key)
     center = {"hips": "Hips", "pelvis": "Hips", "spine": "Spine", "spine1": "Spine1",
               "spine2": "Spine2", "spine01": "Spine", "spine02": "Spine1",
-              "spine03": "Spine2", "chest": "Spine1", "upperchest": "Spine2",
+              "spine03": "Spine2", "spine001": "Spine", "spine002": "Spine1",
+              "spine003": "Spine2", "chest": "Spine1", "upperchest": "Spine2",
               "neck": "Neck", "neck01": "Neck", "head": "Head"}
     if key in center:
         return center[key]
