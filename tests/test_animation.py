@@ -5,17 +5,13 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from studio3d.humanoid_map import map_humanoid, role
-from studio3d.mesh_ops import _read_binary, build_demo_humanoid_glb, inspect_glb
+from studio3d.mesh_ops import _read_binary, bake_demo_glb, build_demo_humanoid_glb, inspect_glb
 from studio3d.server import create_app
-from studio3d.workers.animation_worker import PROFILES, clean_head_weights, rigid_armor_weights
+from studio3d.workers.animation_worker import (bind_alignment, clean_head_weights,
+                                               local_rotations, rigid_armor_weights)
 
 
-def test_animation_profiles():
-    assert PROFILES["standard"] == {}
-    assert PROFILES["heavy"] == {
-        "LeftShoulder": 0, "RightShoulder": 0, "Neck": 0, "Head": .25,
-        "Spine": .75, "Spine1": .55, "Spine2": .40,
-    }
+def test_rigid_armor_weights():
     surface = {"Head": .85, "Neck": .15}
     rigid = {"Head", "LeftShoulder", "RightShoulder"}
     hardened = rigid_armor_weights(surface, rigid)
@@ -87,10 +83,106 @@ def test_stocky_34_bones():
             bone(tip, sign*1.1, .4, finger*.04)
         prev = hips
         for part, z, y in (("UpLeg", .34, 0), ("Leg", .19, -.02),
-                           ("Foot", .055, 0), ("ToeBase", .02, -.21)):
+                           ("Foot", .055, 0), ("ToeBase", .02, .21)):
             prev = expected[side + part] = bone(prev, sign*.22, z, y)
     assert len(pos) == 34
     assert map_humanoid(dict(reversed(list(parents.items()))), pos) == expected
+    turned = {n: (-x, -y, z) for n, (x, y, z) in pos.items()}
+    assert map_humanoid(parents, turned) == expected
+
+
+def test_walk_run_forward_kinematics(tmp_path):
+    from trimesh.transformations import rotation_matrix
+
+    def rot(angle, axis):
+        return rotation_matrix(angle, np.eye(3)[axis])[:3, :3]
+
+    # Granit SkinTokens joint heads (Blender Z-up), mirrored about the midline.
+    target = {"Neck": np.array([0, -.0251, .2048]), "Head": np.array([0, -.0096, .2513])}
+    source = dict(target)
+    parents = {"Neck": None, "Head": "Neck"}
+    for side, sign in (("Left", 1), ("Right", -1)):
+        for chain in (
+            [("Shoulder", .062, -.0251, .2009), ("Arm", .1782, -.0251, .1893),
+             ("ForeArm", .31, -.0289, .0343), ("Hand", .3836, .0137, -.0935)],
+            [("UpLeg", .093, .0292, -.109), ("Leg", .1317, .0408, -.2214),
+             ("Foot", .1511, .0176, -.3066), ("ToeBase", .1666, .1028, -.3919)],
+        ):
+            parent = None
+            for i, (part, x, y, z) in enumerate(chain):
+                key = side + part
+                target[key] = np.array([-sign*x, y, z])
+                # T-pose facing -Y, opposite Granit's +Y.
+                source[key] = np.array([sign*(i+1), 0., 2.]) if chain[0][0] == "Shoulder" else (
+                    np.array([sign*.3, -float(i == 3), 1. - min(i, 2)]))
+                parents[key] = parent
+                parent = key
+
+    facing, correction = bind_alignment(source, target)
+    forward = np.array([0., 1., 0.])
+    assert np.allclose(facing @ -forward, forward)
+    axes = {k: rot(i*.81, 1) @ rot(i*.32, 2) for i, k in enumerate(parents)}
+    model, output = tmp_path / "demo.glb", tmp_path / "clips.glb"
+    build_demo_humanoid_glb(model, rigged=True)
+    bake_demo_glb(model, output)
+    doc, data = _read_binary(output)
+    clips = {a["name"]: a for a in doc["animations"]}
+    for name, flex in (("Walk", .55), ("Run", 1.35)):
+        # Read actual demo swing tracks. The demo has no wrist channels,
+        # so supply a known elbow flexion on the T-pose source.
+        clip = clips[name]
+        angles = {}
+        for channel in clip["channels"]:
+            if channel["target"]["path"] != "rotation":
+                continue
+            key = role(doc["nodes"][channel["target"]["node"]]["name"])
+            acc = doc["accessors"][clip["samplers"][channel["sampler"]]["output"]]
+            offset = doc["bufferViews"][acc["bufferView"]]["byteOffset"]
+            q = np.frombuffer(data, "<f4", acc["count"]*4, offset).reshape(-1, 4)
+            angles[key] = 2*np.arctan2(q[:, 0], q[:, 3])
+
+        for side, sign in (("Left", 1), ("Right", -1)):
+            hands, feet = [], []
+            for swing, step, bend in zip(*(angles[side+p] for p in ("Arm", "UpLeg", "Leg"))):
+                motion = {k: np.eye(3) for k in parents}
+                # Axial twist leaves the T-pose direction invariant, but would
+                # swing an uncorrected A-pose forearm behind the torso.
+                down = rot(sign*np.pi/2, 1) @ rot(1.2, 0)
+                motion[side+"Arm"] = rot(swing, 0) @ down
+                motion[side+"ForeArm"] = rot(swing-flex, 0) @ down
+                motion[side+"UpLeg"] = rot(step, 0)
+                motion[side+"Leg"] = rot(step+bend, 0)
+                motion["Neck"] = rot(.22, 0)
+                motion[side+"Shoulder"] = rot(-.13, 2)
+                local = local_rotations(motion, facing, correction, parents, axes)
+                # Reconstruct joint positions from local rotations, as in the viewer.
+                world, pos = {}, {}
+                for k, parent in parents.items():
+                    world[k] = axes[k] @ local[k] @ axes[k].T
+                    pos[k] = target[k]
+                    if parent:
+                        world[k] = world[parent] @ world[k]
+                        link = target[k] - target[parent]
+                        pos[k] = pos[parent] + world[parent] @ link
+                        assert np.isclose(np.linalg.norm(pos[k]-pos[parent]), np.linalg.norm(link))
+
+                def link(a, b):
+                    return pos[side+b] - pos[side+a]
+
+                upper, lower = link("Arm", "ForeArm"), link("ForeArm", "Hand")
+                assert lower @ forward > 0
+                assert np.cross(upper, lower)[0] > 0
+                for vector, angle in ((upper, swing), (lower, swing-flex),
+                                      (link("UpLeg", "Leg"), step), (link("Leg", "Foot"), step+bend)):
+                    expected = np.array([0., -np.sin(angle), -np.cos(angle)])
+                    assert np.allclose(vector / np.linalg.norm(vector), expected, atol=1e-6)
+                assert np.cross(link("UpLeg", "Leg"), link("Leg", "Foot"))[0] <= 1e-7
+                assert link("Foot", "ToeBase") @ forward > 0
+                hands.append(link("Arm", "Hand") @ forward)
+                feet.append(link("UpLeg", "Foot") @ forward)
+            assert max(hands) > .12
+            assert min(feet) < -.07 and max(feet) > .07
+            assert np.argmax(hands) == np.argmin(feet)
 
 
 def test_demo_animate(tmp_path, monkeypatch):
@@ -113,8 +205,6 @@ def test_demo_animate(tmp_path, monkeypatch):
             raise AssertionError("timeout")
 
         wait("/api/rig")
-        invalid = client.post("/api/animate", data={**form, "anim_profile": "unknown"})
-        assert invalid.status_code == 400 and "profil" in invalid.json()["detail"]
         assert client.post("/api/animate", data=form, files={
             "anim_file": ("empty.glb", source.read_bytes())}).status_code == 400
         result = wait("/api/animate")
@@ -146,14 +236,13 @@ def test_demo_animate(tmp_path, monkeypatch):
 
         received = []
 
-        def fake_worker(paths, rig, target, custom, *, on_log, anim_profile):
-            received.append(anim_profile)
+        def fake_worker(paths, rig, target, custom, *, on_log):
+            received.append(custom.read_bytes())
             target.write_bytes(custom.read_bytes())
 
         monkeypatch.setattr("studio3d.workers.env_manager.run_animate_worker", fake_worker)
-        form["anim_profile"] = "heavy"
         wait("/api/animate", files={"anim_file": ("motion.glb", output.read_bytes())})
-        assert received == ["heavy"]
+        assert received == [output.read_bytes()]
 
 
 def test_animate_worker_reuses_rig_and_cached_downloads(tmp_path, monkeypatch):
@@ -181,11 +270,8 @@ def test_animate_worker_reuses_rig_and_cached_downloads(tmp_path, monkeypatch):
     custom = tmp_path / "UAL1_Standard.glb"
     for source in (None, None, custom):
         env.run_animate_worker(paths, tmp_path / "rig.glb", tmp_path / "output.glb", source)
-    env.run_animate_worker(paths, tmp_path / "rig.glb", tmp_path / "output.glb", custom,
-                           anim_profile="heavy")
-    assert json.loads(calls[0][-1])["anim_profile"] == "standard"
-    assert json.loads(calls[3][-1])["anim_profile"] == "heavy"
-    assert len(calls) == 4 and all(cmd[0] == str(py) for cmd in calls)
+    assert set(json.loads(calls[0][-1])) == {"target", "sources", "output"}
+    assert len(calls) == 3 and all(cmd[0] == str(py) for cmd in calls)
     assert downloads == [f"https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/{n}.glb"
                          for n in ("Soldier", "Xbot")]
     assert json.loads(calls[0][-1]) == json.loads(calls[1][-1])

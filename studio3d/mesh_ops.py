@@ -506,7 +506,7 @@ def bake_demo_glb(source: Path, target: Path):
             if j not in parent:
                 break
             j = parent[j]
-        positions[names[i]] = pos[[0, 2, 1]]
+        positions[names[i]] = pos[[0, 2, 1]] * [1, -1, 1]
     roles = map_humanoid({name: names.get(parent.get(i)) for i, name in names.items()}, positions)
     indices = {name: i for i, name in names.items()}
     hip = indices.get(roles.get("Hips"), joints[0])

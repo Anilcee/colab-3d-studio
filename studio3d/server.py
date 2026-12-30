@@ -627,10 +627,7 @@ def create_app(
 
     @app.post("/api/animate")
     def start_animate(asset_id: str = Form(...), anim_pack: str = Form("standard"),
-                      anim_profile: str = Form("standard"),
                       anim_file: Optional[UploadFile] = File(None)):
-        if anim_profile not in ("standard", "heavy"):
-            raise HTTPException(400, "Geçersiz animasyon profili.")
         if anim_pack != "standard" and not (anim_pack == "custom" and anim_file):
             raise HTTPException(400, "Geçersiz animasyon paketi.")
         if anim_file:
@@ -652,8 +649,7 @@ def create_app(
                 else:
                     from studio3d.workers.env_manager import run_animate_worker
                     job.append("Blender · Hareketler iskelete aktarılıyor (30 FPS)")
-                    run_animate_worker(paths, rig, output, custom, on_log=job.append,
-                                       anim_profile=anim_profile)
+                    run_animate_worker(paths, rig, output, custom, on_log=job.append)
                 info = inspect_glb(output, for_bake=True, source_only=True)
                 if not info["rigged"] or not info["triangles"] or not info["animations"]:
                     raise ValueError("Animasyonlu rig doğrulanamadı.")

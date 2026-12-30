@@ -295,7 +295,6 @@ el('btn-animate').onclick = async () => {
   if (!selectedAsset?.urls.rigged_glb) return;
   const fd = new FormData();
   fd.append('asset_id', selectedAsset.asset_id);
-  fd.append('anim_profile', el('anim-profile').value);
   const file = el('anim-file').files[0];
   if (file) fd.append('anim_file', file);
   el('btn-animate').disabled = true;

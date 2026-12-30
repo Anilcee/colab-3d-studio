@@ -7,6 +7,8 @@ import sys
 
 import importlib.util
 
+import numpy as np
+
 if __name__ == "__main__":
     _hm_path = Path(__file__).resolve().parents[1] / "humanoid_map.py"
     _spec = importlib.util.spec_from_file_location("_studio3d_humanoid_map", _hm_path)
@@ -46,11 +48,6 @@ def skeleton(rig):
     return mapping, rest, sum(lengths) / 2
 
 
-PROFILES = {
-    "standard": {},
-    "heavy": {"LeftShoulder": 0.0, "RightShoulder": 0.0, "Neck": 0.0,
-              "Head": .25, "Spine": .75, "Spine1": .55, "Spine2": .40},
-}
 SHOULDERS = ("LeftShoulder", "RightShoulder")
 LEAKS = (*SHOULDERS, "LeftArm", "RightArm")
 
@@ -76,7 +73,7 @@ def rigid_armor_weights(weights, rigid):
     return {k: .8 * (k == dominant) + .2 * v / total for k, v in weights.items()}
 
 
-def prepare_weights(objects, rig, mapping, anim_profile):
+def prepare_weights(objects, rig, mapping):
     deform = {b.name for b in rig.data.bones if b.use_deform}
     for obj in objects:
         if obj.type != 'MESH' or obj.find_armature() != rig:
@@ -90,8 +87,7 @@ def prepare_weights(objects, rig, mapping, anim_profile):
         for vertex in obj.data.vertices:
             weights = {g.group: g.weight for g in vertex.groups if g.group in valid}
             updated = clean_head_weights(weights, head, leaks)
-            if anim_profile == "heavy":
-                updated = rigid_armor_weights(updated, rigid)
+            updated = rigid_armor_weights(updated, rigid)
             if updated is weights:
                 continue
             for index in weights:
@@ -101,23 +97,81 @@ def prepare_weights(objects, rig, mapping, anim_profile):
                     groups[index].remove([vertex.index])
 
 
-def bake(src, dst, scene, anim_profile="standard"):
+def body_frame(points):
+    """Columns are anatomical left, back and up in Blender world space."""
+    left = points["LeftUpLeg"] - points["RightUpLeg"]
+    left[2] = 0
+    if np.linalg.norm(left) < 1e-8:
+        raise ValueError("Cannot determine hip axis")
+    left = left / np.linalg.norm(left)
+    up = np.array([0., 0., 1.])
+    return np.column_stack((left, np.cross(up, left), up))
+
+
+def align_vector(a, b):
+    """Shortest proper rotation a -> b, independent of imported bone roll."""
+    if min(np.linalg.norm(a), np.linalg.norm(b)) < 1e-8:
+        return np.eye(3)
+    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+    c = np.clip(a @ b, -1., 1.)
+    if c < -1 + 1e-8:
+        axis = np.cross(a, np.eye(3)[np.argmin(abs(a))])
+        return 2 * np.outer(axis, axis) / (axis @ axis) - np.eye(3)
+    x, y, z = np.cross(a, b)
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + skew + skew @ skew / (1 + c)
+
+
+def bind_alignment(source, target):
+    facing = body_frame(target) @ body_frame(source).T
+    common = source.keys() & target.keys()
+    corrections = {k: np.eye(3) for k in common}
+    for side in ("Left", "Right"):
+        for chain in (("Arm", "ForeArm", "Hand"), ("UpLeg", "Leg", "Foot")):
+            for part, child in zip(chain, chain[1:]):
+                k, end = side + part, side + child
+                if k in common and end in common:
+                    corrections[k] = align_vector(target[end] - target[k],
+                                                  facing @ (source[end] - source[k]))
+        # A wrist without a reliable finger axis follows its forearm. Feet
+        # retain their own bind pitch so the soles stay level at rest.
+        wrist, elbow = side + "Hand", side + "ForeArm"
+        if wrist in common and elbow in common:
+            corrections[wrist] = corrections[elbow]
+        elif elbow in common and side + "Arm" in common:
+            corrections[elbow] = corrections[side + "Arm"]
+    return facing, corrections
+
+
+def local_rotations(motion, facing, corrections, ancestors, axes):
+    # C maps the target link onto the facing-aligned source bind link.
+    # Therefore D C v_target follows the animated source link at target length.
+    # Remove the *corrected* parent before changing to local bone axes.
+    world = {k: facing @ d @ facing.T @ corrections[k] for k, d in motion.items()}
+    local = {}
+    for k, rotation in world.items():
+        parent = ancestors[k]
+        if parent:
+            rotation = world[parent].T @ rotation
+        local[k] = axes[k].T @ rotation @ axes[k]
+    return local
+
+
+def bake(src, dst, scene):
     import bpy
     from mathutils import Matrix, Quaternion, Vector
 
-    damping = PROFILES[anim_profile]
     sm, sr, sl = skeleton(src)
     dm, dr, dl = skeleton(dst)
     ratio = dl / max(sl, 1e-6)
     inverse = dst.matrix_world.inverted()
-    # Align facing when the rigs disagree on which side of X is anatomical left.
-    def lateral(rest):
-        return rest["LeftUpLeg"].translation.x - rest["RightUpLeg"].translation.x
-
-    facing = Quaternion((0, 0, 1), math.pi if lateral(sr) * lateral(dr) < 0 else 0)
+    source = {k: np.array(m.translation) for k, m in sr.items()}
+    target = {k: np.array(m.translation) for k, m in dr.items()}
+    facing, corrections = bind_alignment(source, target)
+    facing_rotation = Matrix(facing.tolist()).to_quaternion()
     matched = sr.keys() & dr.keys()
     roles = {dm[k]: k for k in matched}
-    print(f"Profil {anim_profile}: " + ", ".join(
+    print("Retarget: " + ", ".join(
         f"{k}: {sm[k]} -> {dm[k]}" for k in sorted(matched)), flush=True)
     # Compare motion at the nearest shared ancestor, including any skipped links.
     # Express the resulting world-axis delta in the target's rest axes.
@@ -127,7 +181,7 @@ def bake(src, dst, scene, anim_profile="standard"):
         source_parents = {b.name for b in src.pose.bones[sm[key]].parent_recursive}
         ancestors[key] = next((roles[b.name] for b in dst.pose.bones[dm[key]].parent_recursive
                                if b.name in roles and sm[roles[b.name]] in source_parents), None)
-        axes[key] = facing.inverted() @ dr[key].to_quaternion()
+        axes[key] = np.array(dr[key].to_quaternion().to_matrix())
     rest_inverse = {k: sr[k].to_quaternion().inverted() for k in matched}
 
     bones = sorted(dst.pose.bones, key=lambda b: len(b.parent_recursive))
@@ -160,7 +214,9 @@ def bake(src, dst, scene, anim_profile="standard"):
             scene.frame_set(math.floor(t), subframe=t % 1)
             # Solve parent first; convert_local_to_pose handles unmapped intermediate bones.
             samples = {k: src.matrix_world @ src.pose.bones[sm[k]].matrix for k in matched}
-            deltas = {k: samples[k].to_quaternion() @ rest_inverse[k] for k in matched}
+            motion = {k: np.array((samples[k].to_quaternion() @ rest_inverse[k]).to_matrix())
+                      for k in matched}
+            rotations = local_rotations(motion, facing, corrections, ancestors, axes)
             poses = {}
             for bone in bones:
                 args = {}
@@ -172,19 +228,13 @@ def bake(src, dst, scene, anim_profile="standard"):
                 q = Quaternion()
                 location = Vector((0, 0, 0))
                 if key:
-                    delta = deltas[key]
-                    parent = ancestors[key]
-                    if parent:
-                        delta = deltas[parent].inverted() @ delta
-                    q = (axes[key].inverted() @ delta @ axes[key]).normalized()
-                    if key in damping:
-                        q = Quaternion().slerp(q, damping[key])
+                    q = Matrix(rotations[key].tolist()).to_quaternion().normalized()
                     if key in previous and previous[key].dot(q) < 0:
                         q.negate()
                     previous[key] = q
                     if bone == hips:
                         pos = dr[key].translation + ratio * (
-                            facing @ (samples[key].translation - sr[key].translation))
+                            facing_rotation @ (samples[key].translation - sr[key].translation))
                         pose = bone.bone.convert_local_to_pose(Matrix.Identity(4), local, **args)
                         pose.translation = inverse @ pos
                         location = bone.bone.convert_local_to_pose(
@@ -218,12 +268,10 @@ def bake(src, dst, scene, anim_profile="standard"):
     return len(clips)
 
 
-def main(target, sources, output, anim_profile="standard"):
+def main(target, sources, output):
     import bpy
     from mathutils import Matrix
 
-    if anim_profile not in PROFILES:
-        raise ValueError(f"Invalid animation profile: {anim_profile}")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -237,13 +285,13 @@ def main(target, sources, output, anim_profile="standard"):
         bone.matrix_basis = Matrix.Identity(4)
     bpy.context.view_layer.update()
     mapping, _, _ = skeleton(dst)
-    prepare_weights(objects, dst, mapping, anim_profile)
+    prepare_weights(objects, dst, mapping)
     baked = 0
     for path in sources:
         before = set(bpy.data.actions)
         src, imported = load(path)
         originals = set(bpy.data.actions) - before
-        count = bake(src, dst, scene, anim_profile)
+        count = bake(src, dst, scene)
         baked += count
         if not count:
             raise ValueError("Kaynakta klip bulunamadı.")

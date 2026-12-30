@@ -27,8 +27,11 @@ def role(name):
                     return side + limbs[base]
 
 
-def map_humanoid(parents, positions, *, left_sign=-1):
-    """Use named roles first. For anonymous rigs, left defaults to viewer-left."""
+def map_humanoid(parents, positions, *, left_sign=None):
+    """Use named roles first. Infer anonymous sides from feet, falling back to negative X."""
+    infer_side = left_sign is None
+    if infer_side:
+        left_sign = -1
     result = {r: n for n in parents if (r := role(n))}
     used = set(result.values())
 
@@ -94,6 +97,14 @@ def map_humanoid(parents, positions, *, left_sign=-1):
     _, legs = best_pair(hips, True)
     if not legs:
         return result
+    # In right-handed Z-up space, anatomical left is up x forward.
+    # Only trust two agreeing toes. Never relabel a named limb.
+    if infer_side and not any(k.startswith(("Left", "Right")) for k in result):
+        if all(len(path) == 4 for path in legs):
+            toes = [p[path[3]] - p[path[2]] for path in legs]
+            if all(t[1] < -abs(t[0]) for t in toes):
+                left_sign = 1
+                legs = legs[::-1]
     assign("Hips", hips)
     for side, path in zip(("Left", "Right"), legs):
         for part, n in zip(("UpLeg", "Leg", "Foot", "ToeBase"), path):
