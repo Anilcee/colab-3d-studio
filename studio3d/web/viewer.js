@@ -154,6 +154,7 @@ export class StudioViewer {
     this.controls.update();
 
     let boneCount = Object.keys(this.bones).length;
+    this.rigMap = boneCount > 0 ? this._buildRigMap(root) : {};
     if (skinnedMesh || boneCount > 0) {
       this.skeletonHelper = new THREE.SkeletonHelper(root);
       this.skeletonHelper.visible = this.showSkeleton;
@@ -211,21 +212,119 @@ export class StudioViewer {
     return null;
   }
 
+  _buildRigMap(root) {
+    const map = {
+      hips: this._findBone('hips', 'pelvis', 'root'),
+      spine: this._findBone('spine', 'chest', 'torso'),
+      head: this._findBone('head'),
+      lArm: this._findBone('leftarm', 'l_arm', 'left_upperarm', 'upperarm_l'),
+      rArm: this._findBone('rightarm', 'r_arm', 'right_upperarm', 'upperarm_r'),
+      lFore: this._findBone('leftforearm', 'l_forearm', 'lowerarm_l'),
+      rFore: this._findBone('rightforearm', 'r_forearm', 'lowerarm_r'),
+      lUpLeg: this._findBone('leftupleg', 'l_thigh', 'thigh_l'),
+      rUpLeg: this._findBone('rightupleg', 'r_thigh', 'thigh_r'),
+      lLeg: this._findBone('leftleg', 'l_calf', 'calf_l'),
+      rLeg: this._findBone('rightleg', 'r_calf', 'calf_r'),
+    };
+    if (map.lArm && map.rArm && map.lUpLeg && map.rUpLeg) return map;
+
+    // Spatial/geometric fallback for generic template-free rigs (e.g. SkinTokens bone_0..bone_N)
+    const allBones = Object.values(this.bones);
+    if (!allBones.length) return map;
+    if (typeof root.updateMatrixWorld === 'function') root.updateMatrixWorld(true);
+
+    const items = allBones.map((bone) => {
+      const pos = new THREE.Vector3();
+      if (typeof bone.getWorldPosition === 'function') bone.getWorldPosition(pos);
+      else if (bone.position) pos.copy(bone.position);
+      const boneChildren = (bone.children || []).filter((c) => c.isBone);
+      return { bone, pos, boneChildren };
+    });
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const it of items) {
+      if (it.pos.x < minX) minX = it.pos.x;
+      if (it.pos.x > maxX) maxX = it.pos.x;
+      if (it.pos.y < minY) minY = it.pos.y;
+      if (it.pos.y > maxY) maxY = it.pos.y;
+    }
+    const cx = (minX + maxX) * 0.5;
+    const width = Math.max(maxX - minX, 1e-4);
+    const height = Math.max(maxY - minY, 1e-4);
+    for (const it of items) {
+      it.nx = (it.pos.x - cx) / width;
+      it.ny = (it.pos.y - minY) / height;
+    }
+
+    const byBone = new Map(items.map((it) => [it.bone, it]));
+
+    if (!map.hips) {
+      const rootBone = items.find((it) => !it.bone.parent || !it.bone.parent.isBone);
+      map.hips = rootBone ? rootBone.bone : items.sort((a, b) => Math.abs(a.ny - 0.48) - Math.abs(b.ny - 0.48))[0].bone;
+    }
+    const hipsNy = (byBone.get(map.hips) || { ny: 0.45 }).ny;
+
+    if (!map.spine) {
+      const spines = items
+        .filter((it) => it.bone !== map.hips && Math.abs(it.nx) < 0.14 && it.ny > hipsNy + 0.04 && it.ny < 0.80)
+        .sort((a, b) => a.ny - b.ny);
+      if (spines.length) map.spine = spines[0].bone;
+    }
+    if (!map.head) {
+      const heads = items
+        .filter((it) => Math.abs(it.nx) < 0.14 && it.ny > 0.70)
+        .sort((a, b) => b.ny - a.ny);
+      if (heads.length) map.head = heads[0].bone;
+    }
+
+    const pickArm = (sideSign) => {
+      const cands = items
+        .filter((it) => it.nx * sideSign > 0.14 && it.ny > 0.48 && it.boneChildren.length > 0)
+        .sort((a, b) => Math.abs(a.nx) - Math.abs(b.nx));
+      if (!cands.length) return [null, null];
+      // Skip clavicle if parent is torso and child is upper arm, or pick shoulder joint directly
+      const upper = cands[0];
+      const foreCand = upper.boneChildren
+        .map((c) => byBone.get(c))
+        .filter(Boolean)
+        .sort((a, b) => b.nx * sideSign - a.nx * sideSign)[0];
+      return [upper.bone, foreCand ? foreCand.bone : null];
+    };
+
+    const pickLeg = (sideSign) => {
+      const cands = items
+        .filter((it) => it.nx * sideSign > 0.04 && it.ny <= hipsNy + 0.08 && it.ny > 0.22 && it.boneChildren.length > 0)
+        .sort((a, b) => b.ny - a.ny);
+      if (!cands.length) return [null, null];
+      const thigh = cands[0];
+      const kneeCand = thigh.boneChildren
+        .map((c) => byBone.get(c))
+        .filter(Boolean)
+        .sort((a, b) => a.ny - b.ny)[0];
+      return [thigh.bone, kneeCand ? kneeCand.bone : null];
+    };
+
+    const [la, lf] = pickArm(-1);
+    const [ra, rf] = pickArm(1);
+    const [lul, ll] = pickLeg(-1);
+    const [rul, rl] = pickLeg(1);
+
+    map.lArm = map.lArm || la;
+    map.lFore = map.lFore || lf;
+    map.rArm = map.rArm || ra;
+    map.rFore = map.rFore || rf;
+    map.lUpLeg = map.lUpLeg || lul;
+    map.lLeg = map.lLeg || ll;
+    map.rUpLeg = map.rUpLeg || rul;
+    map.rLeg = map.rLeg || rl;
+    return map;
+  }
+
   _applyProceduralAnimation(t) {
     if (!this.restPose.size || this.activeAnim === 'rest') return;
     this._resetRestPose();
 
-    const hips = this._findBone('hips', 'pelvis', 'root');
-    const spine = this._findBone('spine', 'chest', 'torso');
-    const head = this._findBone('head');
-    const lArm = this._findBone('leftarm', 'l_arm', 'left_upperarm', 'upperarm_l');
-    const rArm = this._findBone('rightarm', 'r_arm', 'right_upperarm', 'upperarm_r');
-    const lFore = this._findBone('leftforearm', 'l_forearm', 'lowerarm_l');
-    const rFore = this._findBone('rightforearm', 'r_forearm', 'lowerarm_r');
-    const lUpLeg = this._findBone('leftupleg', 'l_thigh', 'thigh_l');
-    const rUpLeg = this._findBone('rightupleg', 'r_thigh', 'thigh_r');
-    const lLeg = this._findBone('leftleg', 'l_calf', 'calf_l');
-    const rLeg = this._findBone('rightleg', 'r_calf', 'calf_r');
+    const { hips, spine, head, lArm, rArm, lFore, rFore, lUpLeg, rUpLeg, lLeg, rLeg } = this.rigMap || {};
 
     const rot = (bone, x, y, z) => {
       if (!bone) return;
