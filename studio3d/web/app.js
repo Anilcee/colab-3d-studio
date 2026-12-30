@@ -145,27 +145,45 @@ async function runPreflight() {
 }
 
 function subscribeJob(jobId, onComplete) {
-  const es = new EventSource(`/api/jobs/${jobId}/events`);
-  es.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.type === 'log') {
-      appendLog(msg.line);
-    } else if (msg.type === 'status') {
-      es.close();
-      if (msg.status === 'done') {
-        setStatusPill('Tamamlandı', 'done');
-        onComplete(msg.result);
-      } else {
-        setStatusPill('Hata', 'error');
+  let printed = 0;
+  let active = true;
+
+  const poll = async () => {
+    if (!active) return;
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const logs = data.logs || [];
+      for (let i = printed; i < logs.length; i++) {
+        appendLog(logs[i]);
       }
-      el('btn-generate').disabled = false;
-      el('btn-rig').disabled = !selectedAsset;
+      printed = logs.length;
+
+      if (data.status === 'done') {
+        active = false;
+        setStatusPill('Tamamlandı', 'done');
+        el('btn-generate').disabled = false;
+        el('btn-rig').disabled = !selectedAsset;
+        onComplete(data.result);
+        return;
+      }
+      if (data.status === 'error') {
+        active = false;
+        setStatusPill('Hata', 'error');
+        if (data.error) appendLog(`HATA: ${data.error}`);
+        el('btn-generate').disabled = false;
+        el('btn-rig').disabled = !selectedAsset;
+        return;
+      }
+    } catch (err) {
+      // Transient tunnel hiccup: keep polling instead of freezing silently
+      appendLog(`(Bağlantı yenileniyor: ${err.message})`);
     }
+    setTimeout(poll, 1500);
   };
-  es.onerror = () => {
-    es.close();
-    el('btn-generate').disabled = false;
-  };
+
+  poll();
 }
 
 async function runGenerate() {

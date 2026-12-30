@@ -27,28 +27,47 @@ def run_skintokens(repo_dir: Path, input_glb: Path, output_glb: Path) -> None:
 
 
 def run_make_it_animatable(repo_dir: Path, input_glb: Path, output_glb: Path) -> None:
-    print("[rig_worker] Running Make-It-Animatable (Mixamo-compatible humanoid rig)...", flush=True)
-    # Invoke Make-It-Animatable headless inference pipeline
-    work_dir = output_glb.parent / "_mia_tmp"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    script = repo_dir / "inference.py"
-    if not script.exists():
-        script = repo_dir / "app_v2.py"
-    cmd = [
-        sys.executable,
-        str(script),
-        "--input",
+    print("[rig_worker] Loading Make-It-Animatable headless pipeline...", flush=True)
+    import os
+
+    sys.path.insert(0, str(repo_dir))
+    os.chdir(str(repo_dir))
+
+    import app as mia_app  # type: ignore
+
+    mia_app.init_models()
+    db = mia_app.DB()
+    print(f"[rig_worker] Running MIA inference on {input_glb.name}...", flush=True)
+    for _ in mia_app._pipeline(
         str(input_glb),
-        "--output",
-        str(output_glb),
-    ]
-    subprocess.run(cmd, cwd=str(repo_dir), check=True)
-    if not output_glb.exists():
-        # Check if MIA wrote into work_dir
-        candidates = list(work_dir.glob("*.glb"))
-        if candidates:
-            shutil.copyfile(candidates[0], output_glb)
-    shutil.rmtree(work_dir, ignore_errors=True)
+        is_gs=False,
+        no_fingers=True,
+        bw_fix=True,
+        reset_to_rest=False,
+        db=db,
+    ):
+        pass
+
+    # Locate exported rigged GLB from MIA's DB fields or output_dir
+    candidates = []
+    for attr in ("anim_vis_path", "anim_path", "rest_vis_path"):
+        val = getattr(db, attr, None)
+        if val and Path(val).is_file() and str(val).lower().endswith(".glb"):
+            candidates.append(Path(val))
+    if not candidates and db.output_dir and Path(db.output_dir).is_dir():
+        candidates = sorted(
+            Path(db.output_dir).glob("*.glb"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+
+    if not candidates:
+        raise RuntimeError(
+            f"Make-It-Animatable completed but no .glb was found (anim_path={db.anim_path}, anim_vis_path={db.anim_vis_path})."
+        )
+
+    shutil.copyfile(candidates[0], output_glb)
+    print(f"[rig_worker] Copied MIA rigged GLB from {candidates[0].name}", flush=True)
 
 
 def main() -> None:

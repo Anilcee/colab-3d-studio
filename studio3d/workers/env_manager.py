@@ -148,11 +148,12 @@ def ensure_gen_env(paths: StudioPaths, on_log: Optional[LogFn] = None) -> Tuple[
 def ensure_rig_env(
     paths: StudioPaths, rig_engine: str, on_log: Optional[LogFn] = None
 ) -> Tuple[Path, Path, Dict[str, str]]:
-    """Prepare isolated Python 3.11 + PyTorch 2.7 + bpy environment for SkinTokens / Make-It-Animatable."""
+    """Prepare isolated Python 3.11 environments for Make-It-Animatable (cu121) or SkinTokens (cu128)."""
     uv = _ensure_uv(on_log)
-    venv_dir = paths.venvs / "venv_rig"
+    venv_name = "venv_rig_skintokens" if rig_engine == "skintokens" else "venv_rig_mia"
+    venv_dir = paths.venvs / venv_name
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    env = _worker_env(paths, venv_dir, "rig")
+    env = _worker_env(paths, venv_dir, f"rig_{rig_engine}")
 
     if rig_engine == "skintokens":
         commit = PINNED_MODELS["skintokens"]["code_commit"]
@@ -175,7 +176,7 @@ def ensure_rig_env(
                 link.symlink_to(drive_target, target_is_directory=True)
     else:
         repo_dir = paths.local_scratch / "Make-It-Animatable"
-        if not repo_dir.exists():
+        if not (repo_dir / "app.py").exists():
             if on_log:
                 on_log("Cloning Make-It-Animatable (MIT)...")
             _stream_cmd(
@@ -184,20 +185,29 @@ def ensure_rig_env(
                     "clone",
                     "--depth",
                     "1",
-                    "--recursive",
                     PINNED_MODELS["make_it_animatable"]["code_repo"],
                     str(repo_dir),
                 ],
                 env=env,
                 on_log=on_log,
             )
+        for sub in ("output", "data"):
+            drive_target = paths.cache / "rig" / "mia" / sub
+            drive_target.mkdir(parents=True, exist_ok=True)
+            link = repo_dir / sub
+            if not link.exists():
+                link.symlink_to(drive_target, target_is_directory=True)
 
     marker = venv_dir / f".studio3d_rig_{rig_engine}_ready"
     if not marker.exists():
         if not py.exists():
             if on_log:
-                on_log("Creating isolated Python 3.11 rigging environment...")
+                on_log(f"Creating isolated Python 3.11 environment ({venv_name})...")
             _stream_cmd([uv, "venv", "--python", "3.11", str(venv_dir)], env=env, on_log=on_log)
+
+        if rig_engine == "skintokens":
+            if on_log:
+                on_log("Installing PyTorch 2.7 + SkinTokens dependencies...")
             _stream_cmd(
                 [
                     uv,
@@ -214,10 +224,6 @@ def ensure_rig_env(
                 env=env,
                 on_log=on_log,
             )
-        req_file = repo_dir / "requirements.txt"
-        if req_file.exists():
-            if on_log:
-                on_log(f"Installing {rig_engine} requirements...")
             _stream_cmd(
                 [
                     uv,
@@ -226,7 +232,9 @@ def ensure_rig_env(
                     "--python",
                     str(py),
                     "-r",
-                    str(req_file),
+                    str(repo_dir / "requirements.txt"),
+                    "torch==2.7.0",
+                    "torchvision==0.22.0",
                     "packaging",
                     "ninja",
                     "wheel",
@@ -238,7 +246,6 @@ def ensure_rig_env(
                 env=env,
                 on_log=on_log,
             )
-        if rig_engine == "skintokens":
             _stream_cmd(
                 [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
                 cwd=repo_dir,
@@ -249,6 +256,34 @@ def ensure_rig_env(
                 if on_log:
                     on_log("Checking/downloading SkinTokens weights to Drive cache...")
                 _stream_cmd([str(py), "download.py", "--model"], cwd=repo_dir, env=env, on_log=on_log)
+        else:
+            if on_log:
+                on_log("Installing Make-It-Animatable dependencies (first run takes ~2-3 min)...")
+            _stream_cmd(
+                [
+                    uv,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(py),
+                    "-r",
+                    str(repo_dir / "requirements.txt"),
+                    "huggingface_hub",
+                ],
+                cwd=repo_dir,
+                env=env,
+                on_log=on_log,
+            )
+            if not (repo_dir / "output" / "best" / "new" / "bw.pth").exists():
+                if on_log:
+                    on_log("Downloading Make-It-Animatable checkpoints to Drive cache...")
+                dl_code = (
+                    "from huggingface_hub import snapshot_download; "
+                    f"snapshot_download('jasongzy/Make-It-Animatable', "
+                    f"allow_patterns=['output/best/new/**', 'data/**'], local_dir={str(repo_dir)!r})"
+                )
+                _stream_cmd([str(py), "-c", dl_code], cwd=repo_dir, env=env, on_log=on_log)
+
         marker.write_text("ok", encoding="utf-8")
 
     return py, repo_dir, env
