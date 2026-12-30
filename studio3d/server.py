@@ -8,19 +8,20 @@ import base64
 import io
 import json
 import os
-import queue
+import re
 import secrets
-import tempfile
-from urllib.parse import urlencode
 import shutil
+import tempfile
 import threading
 import time
 import traceback
 import uuid
+from contextlib import asynccontextmanager
+from urllib.parse import urlencode
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi import Request
@@ -31,8 +32,9 @@ from PIL import Image
 
 from studio3d.config import DEFAULT_MV_ANGLES, PROFILES, QUALITY_PRESETS, StudioPaths, detect_paths, safe_name
 from studio3d.cv_tools import align_multiview_images, run_post_gen_qa
-from studio3d.mesh_ops import build_demo_humanoid_glb, inspect_glb, load_trimesh
+from studio3d.mesh_ops import build_demo_humanoid_glb, inspect_glb, load_trimesh, optimize_glb
 from studio3d.review import generate_review_sheet
+from studio3d.workers.env_manager import redact
 from studio3d.workers.snapshots import list_snapshot_statuses
 
 MAX_IMAGE_BYTES = 16 * 1024**2
@@ -48,7 +50,8 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 class JobState:
     job_id: str
     kind: str  # "generate" | "rig"
-    status: str = "queued"  # queued | running | done | error
+    status: str = "queued"
+    asset_id: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     logs: List[str] = field(default_factory=list)
     result: Optional[Dict[str, Any]] = None
@@ -56,7 +59,7 @@ class JobState:
 
     def append(self, message: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
-        self.logs.append(f"[{stamp}] {message}")
+        self.logs.append(f"[{stamp}] {redact(message)}")
 
 
 class JobManager:
@@ -65,44 +68,74 @@ class JobManager:
     def __init__(self, paths: StudioPaths) -> None:
         self.paths = paths
         self.jobs: Dict[str, JobState] = {}
-        self._lock = threading.Lock()
-        self._queue: queue.Queue[Tuple[str, Any]] = queue.Queue(maxsize=MAX_PENDING)
+        self._ready = threading.Condition()
+        self._pending = {}
+        self._closing = False
         self._thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._thread.start()
 
-    def submit(self, kind: str, fn) -> JobState:
+    def submit(self, kind: str, fn, *, cleanup=None, asset_id=None) -> JobState:
         job_id = uuid.uuid4().hex[:12]
-        state = JobState(job_id=job_id, kind=kind)
+        state = JobState(job_id=job_id, kind=kind, asset_id=asset_id)
         state.append(f"Job queued ({kind})")
-        with self._lock:
-            completed = [k for k, j in self.jobs.items() if j.status in ("done", "error")]
+        with self._ready:
+            if self._closing:
+                raise HTTPException(503, "Sunucu kapanıyor.")
+            completed = [k for k, j in self.jobs.items() if j.status not in ("queued", "running")]
             if len(self.jobs) - len(completed) >= MAX_PENDING:
                 raise HTTPException(429, "Job queue full.")
             for key in completed[:-MAX_HISTORY]:
                 del self.jobs[key]
             self.jobs[job_id] = state
-            self._queue.put_nowait((job_id, fn))
+            self._pending[job_id] = (fn, cleanup)
+            self._ready.notify()
         return state
+
+    def cancel(self, job_id: str) -> JobState:
+        with self._ready:
+            if job_id not in self.jobs:
+                raise HTTPException(404, "İş bulunamadı.")
+            if job_id not in self._pending:
+                raise HTTPException(409, "Yalnızca kuyrukta bekleyen işler iptal edilebilir.")
+            _, cleanup = self._pending.pop(job_id)
+            state = self.jobs[job_id]
+            state.append("İş iptal edildi.")
+            state.status = "cancelled"
+            if cleanup:
+                cleanup()
+            return state
+
+    def close(self) -> None:
+        with self._ready:
+            self._closing = True
+            for key in list(self._pending):
+                self.cancel(key)
+            self._ready.notify_all()
+        self._thread.join()
 
     def _worker_loop(self) -> None:
         while True:
-            job_id, fn = self._queue.get()
-            state = self.jobs[job_id]
-            state.status = "running"
-            state.append("Starting execution...")
+            with self._ready:
+                self._ready.wait_for(lambda: self._pending or self._closing)
+                if self._closing:
+                    return
+                job_id = next(iter(self._pending))
+                fn, _ = self._pending.pop(job_id)
+                state = self.jobs[job_id]
+                state.status = "running"
+                state.append("Starting execution...")
             try:
                 res = fn(state)
                 state.result = res
                 state.status = "done"
                 state.append("Completed successfully.")
             except Exception as exc:
-                state.error = str(exc)
+                state.error = redact(str(exc), self.paths.hf_token)
                 state.status = "error"
-                state.append(f"ERROR: {exc}")
-                state.append(traceback.format_exc()[-800:])
+                state.append(f"ERROR: {state.error}")
+                state.append(redact(traceback.format_exc(), self.paths.hf_token)[-800:])
             finally:
                 del fn
-                self._queue.task_done()
 
 
 def _detect_gpu() -> Dict[str, Any]:
@@ -153,7 +186,17 @@ def create_app(
     paths.ensure_dirs()
     manager = JobManager(paths)
     token = auth_token if auth_token is not None else os.getenv("STUDIO3D_TOKEN")
-    app = FastAPI(title="Colab 3D Studio API", version="0.1.0")
+    assets_lock = threading.RLock()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(manager.close)
+
+    app = FastAPI(title="Colab 3D Studio API", version="0.1.0", lifespan=lifespan)
+    app.state.manager = manager
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -246,13 +289,14 @@ def create_app(
         profile: str = Form("Boss"),
         quality: str = Form("balanced"),
         seed: int = Form(42),
-        fov: int = Form(20),
+        candidate_count: int = Form(1, ge=1, le=4),
+        fov: int = Form(20, gt=0, lt=180),
         right_angle: int = Form(90),
         back_angle: int = Form(180),
         left_angle: int = Form(270),
         auto_align: bool = Form(True),
         matte: bool = Form(True),
-        target_height: float = Form(1.80),
+        target_height: float = Form(1.80, gt=0, lt=10000),
         front: UploadFile = File(...),
         right: Optional[UploadFile] = File(None),
         back: Optional[UploadFile] = File(None),
@@ -267,6 +311,16 @@ def create_app(
         use_demo = paths.demo_mode or not _detect_gpu()["available"]
 
         def run_task(job: JobState) -> Dict[str, Any]:
+            created = []
+            try:
+                return generate_batch(job, created)
+            except Exception:
+                for directory in created:
+                    if not (directory / "manifest.json").exists():
+                        shutil.rmtree(directory, ignore_errors=True)
+                raise
+
+        def generate_batch(job: JobState, created: list[Path]) -> Dict[str, Any]:
             try:
                 raw_images = {}
                 for image_path in image_paths:
@@ -274,100 +328,115 @@ def create_app(
                         raw_images[image_path.stem] = img.copy()
             finally:
                 shutil.rmtree(staged, ignore_errors=True)
-            folder_name = f"{slug}_{datetime.now():%Y%m%d_%H%M%S}_{job.job_id[:6]}"
-            out_dir = paths.outputs / folder_name
-            out_dir.mkdir(parents=True, exist_ok=True)
-
             # 1. OpenCV Pre-Flight Multi-View Alignment
             align_report: Dict[str, Any] = {}
             if auto_align:
                 job.append(f"Running OpenCV Pre-Flight alignment on {list(raw_images.keys())}...")
                 align_res = align_multiview_images(raw_images, canvas_size=min(1024, res_target))
                 work_images = align_res.aligned_images
-                align_res.diagnostic_sheet.save(out_dir / "preflight_align.png")
                 align_report = align_res.report
                 for w in align_report.get("warnings", []):
                     job.append(f"Pre-flight: {w}")
             else:
                 work_images = raw_images
 
-            for k, im in work_images.items():
-                im.save(out_dir / f"{k}.png")
+            results = []
+            for index in range(candidate_count):
+                candidate_seed = seed + index
+                job.append(f"Aday {index + 1}/{candidate_count} · Seed {candidate_seed}")
+                folder_name = f"{slug}_{datetime.now():%Y%m%d_%H%M%S}_{job.job_id}_{index}"
+                out_dir = paths.outputs / folder_name
+                out_dir.mkdir()
+                created.append(out_dir)
+                if auto_align:
+                    align_res.diagnostic_sheet.save(out_dir / "preflight_align.png")
+                for k, im in work_images.items():
+                    im.save(out_dir / f"{k}.png")
 
-            glb_path = out_dir / f"{slug}_mobile.glb"
-            t0 = time.monotonic()
+                glb_path = out_dir / f"{slug}_mobile.glb"
+                t0 = time.monotonic()
 
-            if use_demo:
-                job.append("Demo/CPU mode active — generating stylized A-pose humanoid GLB...")
-                time.sleep(0.4)
-                glb_info = build_demo_humanoid_glb(glb_path, rigged=False)
-            else:
-                from studio3d.workers.env_manager import run_gen_worker
+                if use_demo:
+                    job.append("Demo/CPU mode active — generating stylized A-pose humanoid GLB...")
+                    time.sleep(0.4)
+                    glb_info = build_demo_humanoid_glb(glb_path, rigged=False)
+                else:
+                    from studio3d.workers.env_manager import run_gen_worker
 
-                job.append(f"Dispatching to isolated GPU worker ({engine}, res={res_target}, seed={seed})...")
-                worker_opts = {
-                    "engine": engine,
-                    "name": slug,
-                    "faces": faces_target,
-                    "tex": tex_target,
-                    "res": res_target,
-                    "tokens": tokens_target,
-                    "seed": seed,
-                    "fov": fov,
-                    "matte": matte,
-                    "target_height": target_height,
-                    "mv_angles": angles,
-                }
-                run_gen_worker(
-                    paths=paths,
-                    out_dir=out_dir,
-                    glb_path=glb_path,
-                    options=worker_opts,
-                    on_log=job.append,
+                    job.append(f"Dispatching to isolated GPU worker ({engine}, res={res_target}, seed={candidate_seed})...")
+                    worker_opts = {
+                        "engine": engine,
+                        "name": slug,
+                        "faces": faces_target,
+                        "tex": tex_target,
+                        "res": res_target,
+                        "tokens": tokens_target,
+                        "seed": candidate_seed,
+                        "fov": fov,
+                        "matte": matte,
+                        "target_height": target_height,
+                        "mv_angles": angles,
+                    }
+                    run_gen_worker(
+                        paths=paths,
+                        out_dir=out_dir,
+                        glb_path=glb_path,
+                        options=worker_opts,
+                        on_log=job.append,
+                    )
+                    glb_info = inspect_glb(glb_path)
+
+                # 2. CPU Orthographic Review + OpenCV Post-Gen Auto-QA
+                job.append("Rendering 12-angle review sheet & OpenCV QA diff heatmap...")
+                tm = load_trimesh(glb_path)
+                review_stats = generate_review_sheet(
+                    tm.vertices, tm.faces, out_dir / "review.png", visual=tm.visual
                 )
-                glb_info = inspect_glb(glb_path)
+                qa_report = run_post_gen_qa(
+                    tm.vertices, tm.faces, work_images, out_dir, visual=tm.visual, mv_angles=angles
+                )
+                job.append(
+                    f"OpenCV Auto-QA score: {qa_report['score_100']}% (mean silhouette IoU={qa_report['mean_iou']})"
+                )
 
-            # 2. CPU Orthographic Review + OpenCV Post-Gen Auto-QA
-            job.append("Rendering 12-angle review sheet & OpenCV QA diff heatmap...")
-            tm = load_trimesh(glb_path)
-            review_stats = generate_review_sheet(
-                tm.vertices, tm.faces, out_dir / "review.png", visual=tm.visual
-            )
-            qa_report = run_post_gen_qa(
-                tm.vertices, tm.faces, work_images, out_dir, visual=tm.visual, mv_angles=angles
-            )
-            job.append(
-                f"OpenCV Auto-QA score: {qa_report['score_100']}% (mean silhouette IoU={qa_report['mean_iou']})"
-            )
+                duration = round(time.monotonic() - t0, 2)
+                manifest = {
+                    "asset_id": folder_name,
+                    "name": slug,
+                    "engine": "demo_humanoid" if use_demo else engine,
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                    "duration_seconds": duration,
+                    "profile": profile,
+                    "settings": {
+                        "seed": candidate_seed,
+                        "fov": fov,
+                        "resolution": res_target,
+                        "faces_target": faces_target,
+                        "texture": tex_target,
+                        "matte": matte,
+                        "views": list(work_images.keys()),
+                        "mv_angles": angles,
+                    },
+                    "glb_file": glb_path.name,
+                    "glb_info": glb_info,
+                    "preflight": align_report,
+                    "review": review_stats,
+                    "qa": qa_report,
+                }
+                results.append(manifest)
+                del tm
 
-            duration = round(time.monotonic() - t0, 2)
-            manifest = {
-                "asset_id": folder_name,
-                "name": slug,
-                "engine": "demo_humanoid" if use_demo else engine,
-                "created_at": datetime.now().isoformat(timespec="seconds"),
-                "duration_seconds": duration,
-                "profile": profile,
-                "settings": {
-                    "seed": seed,
-                    "fov": fov,
-                    "resolution": res_target,
-                    "faces_target": faces_target,
-                    "texture": tex_target,
-                    "matte": matte,
-                    "views": list(work_images.keys()),
-                    "mv_angles": angles,
-                },
-                "glb_file": glb_path.name,
-                "glb_info": glb_info,
-                "preflight": align_report,
-                "review": review_stats,
-                "qa": qa_report,
-            }
-            (out_dir / "manifest.json").write_text(
-                json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            return manifest
+            best = max(results, key=lambda item: item["qa"]["score_100"])
+            for item in results:
+                if candidate_count > 1:
+                    item.update(batch_id=job.job_id, is_best=item is best)
+                (paths.outputs / item["asset_id"] / "manifest.json").write_text(
+                    json.dumps(item, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            if candidate_count == 1:
+                return best
+            job.append(f"En iyi aday · Seed {best['settings']['seed']} · QA {best['qa']['score_100']}")
+            return {**best, "candidates": results}
 
         staged = Path(tempfile.mkdtemp(dir=paths.jobs_cache))
         image_paths = []
@@ -377,7 +446,7 @@ def create_app(
                     image_paths.append(staged / f"{key}.png")
                     with _read_upload_image(uf) as image:
                         image.save(image_paths[-1])
-            state = manager.submit("generate", run_task)
+            state = manager.submit("generate", run_task, cleanup=lambda: shutil.rmtree(staged, ignore_errors=True))
         except Exception:
             shutil.rmtree(staged, ignore_errors=True)
             raise
@@ -439,15 +508,14 @@ def create_app(
         )
         return manifest
 
-    @app.post("/api/rig")
-    def start_rig(
-        asset_id: str = Form(...),
-        rig_engine: str = Form("make_it_animatable"),
-    ) -> Dict[str, Any]:
-        if rig_engine not in ("make_it_animatable", "skintokens"):
-            raise HTTPException(400, "Invalid rig engine.")
-        asset_dir = (paths.outputs / asset_id).resolve()
-        if not asset_dir.is_relative_to(paths.outputs.resolve()) or asset_dir == paths.outputs.resolve() or not asset_dir.is_dir():
+    def resolve_asset(asset_id: str):
+        root = paths.outputs.resolve()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", asset_id):
+            raise HTTPException(404, "Geçersiz model kimliği.")
+        asset_dir = root / asset_id
+        resolved = asset_dir.resolve()
+        if (not resolved.is_relative_to(root) or resolved != asset_dir
+                or asset_dir.is_symlink() or not asset_dir.is_dir()):
             raise HTTPException(status_code=404, detail="Asset folder not found.")
 
         manifest_path = asset_dir / "manifest.json"
@@ -458,6 +526,54 @@ def create_app(
         if not src_glb.resolve().is_relative_to(asset_dir) or not src_glb.is_file():
             raise HTTPException(status_code=404, detail="Source GLB not found.")
 
+        return asset_dir, manifest, src_glb
+
+    @app.delete("/api/assets/{asset_id}")
+    def delete_asset(asset_id: str):
+        with assets_lock:
+            directory, _, _ = resolve_asset(asset_id)
+            if any(j.asset_id == asset_id and j.status in ("running", "queued")
+                   for j in manager.jobs.copy().values()):
+                raise HTTPException(409, "Bu model için bekleyen veya çalışan bir iş var.")
+            shutil.rmtree(directory)
+        return {"deleted": asset_id}
+
+    @app.post("/api/optimize")
+    def optimize(asset_id: str = Form(...), rigged: bool = Form(False)):
+        with assets_lock:
+            folder, source, src = resolve_asset(asset_id)
+            if rigged:
+                src = folder / source.get("rigged_file", "")
+                if not src.resolve().is_relative_to(folder) or not src.is_file():
+                    raise HTTPException(404, "Rigged GLB bulunamadı.")
+            name = safe_name(source["name"]) + "_optimized"
+            dest = paths.outputs / f"{name}_{uuid.uuid4().hex[:12]}"
+            dest.mkdir()
+            try:
+                target = dest / f"{name}.glb"
+                stats = optimize_glb(src, target)
+                info = inspect_glb(target)
+                mesh = load_trimesh(target)
+                review = generate_review_sheet(mesh.vertices, mesh.faces, dest / "review.png", visual=mesh.visual)
+                result = dict(asset_id=dest.name, name=name, source_asset_id=asset_id,
+                              engine="optimized", profile=source.get("profile"), settings=stats,
+                              created_at=datetime.now().isoformat(timespec="seconds"),
+                              glb_file=target.name, glb_info=info, review=review)
+                if info["rigged"]:
+                    result.update(rigged_file=target.name, rig_info=info)
+                (dest / "manifest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+                return result
+            except Exception as exc:
+                shutil.rmtree(dest, ignore_errors=True)
+                raise HTTPException(422, f"GLB optimize edilemedi. {exc}") from exc
+
+    @app.post("/api/rig")
+    def start_rig(
+        asset_id: str = Form(...),
+        rig_engine: str = Form("make_it_animatable"),
+    ) -> Dict[str, Any]:
+        if rig_engine not in ("make_it_animatable", "skintokens"):
+            raise HTTPException(400, "Invalid rig engine.")
         use_demo = paths.demo_mode or not _detect_gpu()["available"]
 
         def run_rig_task(job: JobState) -> Dict[str, Any]:
@@ -497,8 +613,16 @@ def create_app(
             job.append(f"Rig ready: {rig_info['joints']} joints ({duration}s).")
             return manifest
 
-        state = manager.submit("rig", run_rig_task)
+        with assets_lock:
+            asset_dir, manifest, src_glb = resolve_asset(asset_id)
+            manifest_path = asset_dir / "manifest.json"
+            state = manager.submit("rig", run_rig_task, asset_id=asset_id)
         return {"job_id": state.job_id, "status": state.status}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        job = manager.cancel(job_id)
+        return {"job_id": job_id, "status": job.status}
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> Dict[str, Any]:
@@ -528,7 +652,7 @@ def create_app(
                     payload = json.dumps({"type": "log", "line": job.logs[sent]})
                     yield f"data: {payload}\n\n"
                     sent += 1
-                if job.status in ("done", "error"):
+                if job.status in ("done", "error", "cancelled"):
                     done_payload = json.dumps(
                         {
                             "type": "status",
@@ -545,12 +669,8 @@ def create_app(
 
     @app.get("/api/assets")
     def list_assets() -> Dict[str, Any]:
-        items: List[Dict[str, Any]] = []
-        for mpath in sorted(
-            paths.outputs.glob("*/manifest.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        ):
+        items = []
+        for mpath in paths.outputs.glob("*/manifest.json"):
             try:
                 if not mpath.resolve().is_relative_to(paths.outputs.resolve()):
                     continue
@@ -580,10 +700,11 @@ def create_app(
                         else None
                     ),
                 }
-                items.append(data)
+                items.append((mpath.stat().st_mtime, data))
             except Exception:
                 continue
-        return {"assets": items}
+        items.sort(key=lambda item: item[0], reverse=True)
+        return {"assets": [data for _, data in items]}
 
     @app.get("/api/files/{asset_id}/{filename}")
     def get_asset_file(asset_id: str, filename: str) -> FileResponse:
@@ -611,7 +732,7 @@ def main() -> None:
     app = create_app(workspace_dir=args.workspace, demo_mode=args.demo, auth_token=token)
     tunnel_proc = None
     if args.tunnel:
-        from studio3d.tunnel import start_cloudflared_tunnel
+        from studio3d.tunnel import start_cloudflared_tunnel, stop_tunnel
 
         paths = detect_paths(workspace_dir=args.workspace, demo_mode=args.demo)
         tunnel_proc, public_url = start_cloudflared_tunnel(
@@ -623,7 +744,7 @@ def main() -> None:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=not token)
     finally:
         if tunnel_proc is not None:
-            tunnel_proc.terminate()
+            stop_tunnel(tunnel_proc)
 
 
 if __name__ == "__main__":

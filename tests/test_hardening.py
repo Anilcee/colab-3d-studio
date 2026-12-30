@@ -92,12 +92,17 @@ def test_partial_weights(tmp_path, monkeypatch, engine, first):
     file = tmp_path / first
     file.parent.mkdir(parents=True)
     file.write_bytes(b"one")
+    if engine == "make_it_animatable":
+        mixamo = tmp_path / "data/Mixamo"
+        mixamo.mkdir(parents=True)
+        for name in ("bones.fbx", "bones_vroid.fbx"):
+            (mixamo / name).write_bytes(b"Kaydara FBX Binary" + bytes(2000))
     calls = []
     monkeypatch.setattr(env, "_attach_rig_weight_links", lambda *args: None)
     monkeypatch.setattr(env, "_stream_cmd", lambda cmd, **kwargs: calls.append(cmd))
     with pytest.raises(RuntimeError, match="Incomplete"):
         env._ensure_rig_weights(paths, engine, Path("python"), tmp_path, {}, None)
-    assert calls
+    assert calls and first in calls[0][-1]
 
 
 def test_pixal_needs_json(tmp_path, monkeypatch):

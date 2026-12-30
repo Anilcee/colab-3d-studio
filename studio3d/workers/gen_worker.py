@@ -166,6 +166,8 @@ def main() -> None:
 
     import torch  # type: ignore
 
+    if not torch.cuda.is_available():
+        raise RuntimeError("Worker CUDA aygıtını göremiyor. Colab GPU ve sürücü uyumunu kontrol edin.")
     print(f"[gen_worker] Motor={engine} | GPU={torch.cuda.get_device_name(0)}", flush=True)
 
     if engine in ("pixal3d_mv", "pixal3d"):
@@ -281,11 +283,12 @@ def main() -> None:
     # Normalize pivot to Y=0 bottom-center & target game height
     bounds = glb.bounds
     height = float(bounds[1][1] - bounds[0][1])
-    if height > 1e-6:
+    if math.isfinite(height) and height > 1e-6:
         glb.apply_scale(float(opt.get("target_height", 1.80)) / height)
         b = glb.bounds
         glb.apply_translation([-(b[0][0] + b[1][0]) * 0.5, -b[0][1], -(b[0][2] + b[1][2]) * 0.5])
-
+    else:
+        raise RuntimeError("Üretilen modelin Y yüksekliği geçersiz.")
     glb.export(str(glb_path))
     print(f"[gen_worker] GLB kaydedildi: {glb_path.name} ({len(glb.faces)} üçgen)", flush=True)
 

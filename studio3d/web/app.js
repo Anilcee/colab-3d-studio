@@ -177,6 +177,17 @@ async function runPreflight() {
 }
 
 function subscribeJob(jobId, onComplete) {
+  const cancel = addText(el('queued-jobs'), 'button', 'hidden hover:underline', 'Bekleyen işi iptal et · ' + jobId);
+  cancel.onclick = async () => {
+    cancel.disabled = true;
+    try {
+      const response = await fetch('/api/jobs/' + jobId + '/cancel', { method: 'POST' });
+      if (!response.ok) throw new Error((await response.json()).detail);
+    } catch (err) {
+      appendLog(err.message);
+      cancel.disabled = false;
+    }
+  };
   let printed = 0;
   let active = true;
 
@@ -186,6 +197,8 @@ function subscribeJob(jobId, onComplete) {
       const res = await fetch(`/api/jobs/${jobId}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      cancel.classList.toggle('hidden', data.status !== 'queued');
+      if (['done', 'error', 'cancelled'].includes(data.status)) cancel.remove();
       const logs = data.logs || [];
       for (let i = printed; i < logs.length; i++) {
         appendLog(logs[i]);
@@ -197,12 +210,13 @@ function subscribeJob(jobId, onComplete) {
         setStatusPill('Tamamlandı', 'done');
         el('btn-generate').disabled = false;
         el('btn-rig').disabled = !selectedAsset;
-        onComplete(data.result);
+        await onComplete(data.result).catch(err => appendLog(err.message));
         return;
       }
-      if (data.status === 'error') {
+      if (data.status === 'error' || data.status === 'cancelled') {
         active = false;
-        setStatusPill('Hata', 'error');
+        if (data.status === 'cancelled') setStatusPill('İptal edildi');
+        else setStatusPill('Hata', 'error');
         if (data.error) appendLog(`HATA: ${data.error}`);
         el('btn-generate').disabled = false;
         el('btn-rig').disabled = !selectedAsset;
@@ -228,6 +242,7 @@ async function runGenerate() {
   fd.append('engine', el('sel-engine').value);
   fd.append('profile', el('sel-profile').value);
   fd.append('quality', el('sel-quality').value);
+  fd.append('candidate_count', el('candidate-count').value);
   fd.append('seed', el('inp-seed').value || '42');
   fd.append('auto_align', el('chk-align').checked ? 'true' : 'false');
   fd.append('matte', el('chk-matte').checked ? 'true' : 'false');
@@ -274,20 +289,25 @@ async function runRig() {
   }
 }
 
-async function selectAsset(asset) {
+async function selectAsset(asset, version = asset.urls.rigged_glb ? 'rigged_glb' : 'glb') {
+  const picker = el('glb-version');
+  picker.value = version;
+  picker.disabled = !asset.urls.rigged_glb || asset.urls.rigged_glb === asset.urls.glb;
+  el('btn-delete').disabled = false;
+  el('btn-optimize').disabled = false;
   selectedAsset = asset;
   el('qa-score-badge').textContent = '';
   el('qa-score-badge').classList.add('hidden');
   el('qa-metrics').classList.add('hidden');
   el('btn-rig').disabled = false;
 
-  const glbUrl = asset.urls.rigged_glb || asset.urls.glb;
-  el('hud-name').textContent = `${asset.name}${asset.urls.rigged_glb ? ' (Rigged)' : ''}`;
+  const glbUrl = asset.urls[version];
+  el('hud-name').textContent = `${asset.name}${version === 'rigged_glb' ? ' (Rigged)' : ''}`;
   const dl = el('btn-download-glb');
   dl.href = glbUrl;
   dl.classList.remove('hidden');
 
-  const stats = await viewer.loadGLB(glbUrl);
+  const stats = await viewer.loadGLB(glbUrl).catch(err => appendLog('GLB açılamadı · ' + err.message));
   if (!stats || selectedAsset !== asset) return;
   el('hud-tris').textContent = `${stats.triangles.toLocaleString()} üçgen`;
 
@@ -328,7 +348,7 @@ async function selectAsset(asset) {
   }
   el('heatmap-legend').classList.toggle('hidden', !asset.urls.heatmap);
   el('review-legend').classList.toggle('hidden', !asset.urls.review);
-  if (asset.urls.heatmap) switchQaTab('heatmap');
+  switchQaTab(asset.urls.heatmap ? 'heatmap' : 'review');
   const ul = el('qa-warnings');
   ul.innerHTML = '';
   for (const w of [...(asset.preflight?.warnings || []), ...(asset.qa?.warnings || [])]) {
@@ -337,6 +357,54 @@ async function selectAsset(asset) {
     ul.appendChild(li);
   }
 }
+
+el('glb-version').onchange = e => selectAsset(selectedAsset, e.target.value);
+
+el('btn-optimize').onclick = async () => {
+  if (!selectedAsset) return;
+  const fd = new FormData();
+  fd.append('asset_id', selectedAsset.asset_id);
+  fd.append('rigged', el('glb-version').value === 'rigged_glb');
+  el('btn-optimize').disabled = true;
+  setStatusPill('Optimize ediliyor', 'running');
+  try {
+    const res = await fetch('/api/optimize', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail);
+    await refreshGallery(data.asset_id);
+    appendLog(data.name + ' kaydedildi. Silinen adacık sayısı · ' + data.settings.removed_islands);
+    setStatusPill('Hazır', 'done');
+  } catch (err) {
+    appendLog(err.message);
+    setStatusPill('Hata', 'error');
+  } finally {
+    el('btn-optimize').disabled = !selectedAsset;
+  }
+};
+
+el('btn-delete').onclick = async () => {
+  const asset = selectedAsset;
+  if (!asset || !confirm(asset.name + ' ve tüm sürümleri kalıcı olarak silinsin mi?')) return;
+  try {
+    const res = await fetch('/api/assets/' + encodeURIComponent(asset.asset_id), { method: 'DELETE' });
+    if (!res.ok) throw new Error((await res.json()).detail);
+    if (selectedAsset?.asset_id === asset.asset_id) {
+      selectedAsset = null;
+      viewer.clear();
+      for (const id of ['btn-delete', 'btn-rig', 'btn-optimize', 'glb-version']) el(id).disabled = true;
+      for (const id of ['btn-download-glb', 'hud-bones', 'anim-bar', 'qa-score-badge', 'qa-metrics',
+        'img-review', 'img-heatmap', 'img-preflight', 'review-legend', 'heatmap-legend']) el(id).classList.add('hidden');
+      el('qa-placeholder').classList.remove('hidden');
+      el('qa-warnings').replaceChildren();
+      el('hud-name').textContent = 'Model seçilmedi';
+      el('hud-tris').textContent = '0 üçgen';
+      el('glb-version').value = 'glb';
+    }
+    await refreshGallery();
+  } catch (err) {
+    appendLog(err.message);
+  }
+};
 
 async function refreshGallery(autoSelectId = null) {
   const res = await fetch('/api/assets');
@@ -359,6 +427,8 @@ async function refreshGallery(autoSelectId = null) {
     addText(info, 'div', 'text-[10px] text-slate-400',
       asset.engine + ' · ' + (asset.glb_info?.triangles ?? '?') + ' △');
     const tags = addText(card, 'div', 'flex flex-col items-end gap-1 shrink-0');
+    if (asset.batch_id) addText(info, 'div', 'text-[10px] text-sky-300', 'Seed ' + asset.settings.seed);
+    if (asset.is_best) addText(tags, 'span', 'text-[10px] text-amber-300', '★ En iyi');
     if (isRigged) addText(tags, 'span', 'text-[10px] px-1.5 rounded bg-emerald-950 text-emerald-300', 'RIG');
     if (asset.qa?.score_100 != null) addText(tags, 'span', 'text-[10px] text-sky-400',
       'QA ' + asset.qa.score_100 + '%');
@@ -366,7 +436,7 @@ async function refreshGallery(autoSelectId = null) {
     list.appendChild(card);
 
     if (autoSelectId && asset.asset_id === autoSelectId) {
-      selectAsset(asset);
+      await selectAsset(asset);
     }
   }
 }

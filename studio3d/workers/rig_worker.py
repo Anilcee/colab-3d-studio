@@ -33,7 +33,12 @@ def run_make_it_animatable(repo_dir: Path, input_glb: Path, output_glb: Path) ->
     sys.path.insert(0, str(repo_dir))
     os.chdir(str(repo_dir))
 
-    import app as mia_app  # type: ignore
+    try:
+        import bpy  # type: ignore
+        import app as mia_app  # type: ignore
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("Blender veya MIA açılamadı. libgl1, libxi6, libxrender1 ve "
+                           "data/Mixamo içindeki bones FBX dosyalarını kontrol edin.") from exc
 
     _run_mia(mia_app, input_glb, output_glb)
 
@@ -54,7 +59,7 @@ def _run_mia(app, input_glb: Path, output_glb: Path) -> None:
         app.vis(True, "LeftArm", True, db)
         app.vis_blender(False, True, None, None, None, True, True, db)
         if not db.anim_vis_path or not Path(db.anim_vis_path).is_file():
-            raise RuntimeError("MIA failed to export rigged GLB via FBX2glTF.")
+            raise RuntimeError("Rigli GLB üretilemedi. Blender bpy ve util/FBX2glTF çalıştırma izinlerini kontrol edin.")
         shutil.copyfile(db.anim_vis_path, output_glb)
     finally:
         if getattr(db, "output_dir", None):

@@ -1,0 +1,23 @@
+name: Studio 3D
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -e ".[dev]"
+      - run: pytest -v
+      - name: Compile notebook cells
+        run: pytest -v tests/test_hardening.py::test_notebook
+      - run: node --check studio3d/web/app.js
+      - run: node --check studio3d/web/viewer.js
+      - run: node tests/viewer.mjs

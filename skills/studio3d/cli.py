@@ -15,6 +15,7 @@ import httpx
 
 
 def _wait_for_job(client: httpx.Client, job_id: str, poll_interval: float = 1.0) -> Dict[str, Any]:
+    print(f"Job ID: {job_id}", flush=True)
     printed = 0
     while True:
         r = client.get(f"/api/jobs/{job_id}")
@@ -26,6 +27,8 @@ def _wait_for_job(client: httpx.Client, job_id: str, poll_interval: float = 1.0)
         printed = len(logs)
         if data["status"] == "done":
             return data["result"]
+        if data["status"] == "cancelled":
+            raise RuntimeError("İş iptal edildi.")
         if data["status"] == "error":
             raise RuntimeError(data.get("error") or "Remote job failed.")
         time.sleep(poll_interval)
@@ -64,6 +67,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("status", help="Check remote server & GPU status")
 
     sub.add_parser("assets", help="List gallery assets")
+    sub.add_parser("cancel").add_argument("--job-id", required=True)
     upload = sub.add_parser("upload")
     upload.add_argument("--file", type=Path, required=True)
     upload.add_argument("--name", default="")
@@ -85,6 +89,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_gen.add_argument("--profile", default="Boss")
     p_gen.add_argument("--quality", default="balanced", choices=["balanced", "high", "low_vram"])
     p_gen.add_argument("--seed", type=int, default=42)
+    p_gen.add_argument("--candidate-count", type=int, choices=range(1, 5), default=1)
     p_gen.add_argument("--front", required=True)
     p_gen.add_argument("--right")
     p_gen.add_argument("--back")
@@ -102,6 +107,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     headers = {"Authorization": f"Bearer {args.token}"} if args.token else {}
     with httpx.Client(base_url=args.url.rstrip("/"), headers=headers, timeout=180.0) as client:
+        if args.cmd == "cancel":
+            response = client.post(f"/api/jobs/{args.job_id}/cancel")
+            response.raise_for_status()
+            print(response.json()["status"])
+            return 0
+
         if args.cmd == "upload":
             with args.file.open("rb") as stream:
                 r = client.post("/api/upload_glb", data={"name": args.name},
@@ -149,6 +160,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "profile": args.profile,
                 "quality": args.quality,
                 "seed": str(args.seed),
+                "candidate_count": str(args.candidate_count),
                 "auto_align": "true",
                 "matte": "true",
             }

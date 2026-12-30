@@ -69,6 +69,7 @@ class StudioPaths:
     root: Path
     local_scratch: Path
     demo_mode: bool = False
+    hf_token: str | None = field(default=None, repr=False)
 
     inputs: Path = field(init=False)
     outputs: Path = field(init=False)

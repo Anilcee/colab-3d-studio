@@ -31,3 +31,58 @@ resolve({ scene: root });
 assert.equal(await pending, null);
 assert.equal(viewer.currentRoot, null);
 assert.equal(released, 8);
+
+// Exercise gallery version, optimization and deletion with a small DOM adapter.
+const controls = new Map();
+function element(id) {
+  if (!controls.has(id)) controls.set(id, {
+    classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, closest() { return this; }, querySelector() { return this; },
+    appendChild() {}, replaceChildren() {},
+  });
+  return controls.get(id);
+}
+globalThis.document = {
+  getElementById: element, querySelectorAll: () => [], createElement: () => element(Symbol()),
+};
+globalThis.window = { addEventListener() {} };
+globalThis.location = { href: 'http://localhost/' };
+const loaded = [];
+globalThis.StudioViewer = class {
+  async loadGLB(url) { loaded.push(url); return { triangles: 12, boneCount: 0 }; }
+  clear() { loaded.push(null); }
+};
+const original = { asset_id: 'a', name: 'Test', urls: { glb: 'base.glb', rigged_glb: 'rig.glb' } };
+const optimized = { asset_id: 'b', name: 'Copy', settings: { removed_islands: 1 }, urls: { glb: 'copy.glb' } };
+let deleted = false;
+globalThis.fetch = async (path, options = {}) => {
+  if (path === '/api/optimize') {
+    assert.equal(options.body.get('asset_id'), 'a');
+    assert.equal(options.body.get('rigged'), 'false');
+    return { ok: true, json: async () => optimized };
+  }
+  if (options.method === 'DELETE') {
+    assert.equal(path, '/api/assets/b');
+    deleted = true;
+    return { ok: true };
+  }
+  return { ok: true, json: async () => ({ assets: deleted ? [original] : [original, optimized] }) };
+};
+const controller = readFileSync(new URL('../studio3d/web/app.js', import.meta.url), 'utf8')
+  .replace(/^import .*;$/gm, '').replace(/fetchStatus\(\);\s*refreshGallery\(\);\s*$/, 'export { selectAsset };');
+const ui = await import('data:text/javascript,' + encodeURIComponent(controller));
+await ui.selectAsset(original);
+assert.equal(element('btn-download-glb').href, 'rig.glb');
+const picker = element('glb-version');
+picker.value = 'glb';
+await picker.onchange({ target: picker });
+assert.equal(element('btn-download-glb').href, 'base.glb');
+await element('btn-optimize').onclick();
+assert.deepEqual(loaded, ['rig.glb', 'base.glb', 'copy.glb']);
+globalThis.confirm = () => false;
+await element('btn-delete').onclick();
+assert.equal(deleted, false);
+globalThis.confirm = () => true;
+await element('btn-delete').onclick();
+assert.equal(deleted, true);
+assert.equal(loaded.at(-1), null);

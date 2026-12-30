@@ -59,18 +59,18 @@ def load_trimesh(path: Path) -> trimesh.Trimesh:
         geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
         if not geoms:
             raise ValueError("No mesh geometry found in scene.")
-        return loaded.dump(concatenate=True)
+        if callable(getattr(loaded, "to_geometry", None)) and len(geoms) == len(loaded.geometry):
+            return loaded.to_geometry()
+        return trimesh.util.concatenate([g for g in loaded.dump() if isinstance(g, trimesh.Trimesh)])
     if isinstance(loaded, trimesh.Trimesh):
         return loaded
     raise ValueError(f"Unsupported mesh type: {type(loaded)}")
 
 
-def _remove_small_islands(mesh: trimesh.Trimesh, min_island_ratio: float) -> Tuple[trimesh.Trimesh, int]:
-    """Remove tiny disconnected mesh components without requiring scipy/networkx."""
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    n_verts = len(mesh.vertices)
-    if len(faces) <= 64 or n_verts == 0:
-        return mesh, 0
+def _island_indices(faces, n_verts, min_island_ratio):
+    """Return retained triangle indices, preserving original vertex/skin/UV indexing."""
+    if not len(faces) or n_verts == 0:
+        return None, 0
 
     parent = list(range(n_verts))
 
@@ -94,7 +94,7 @@ def _remove_small_islands(mesh: trimesh.Trimesh, min_island_ratio: float) -> Tup
         comp_faces.setdefault(find(a), []).append(fi)
 
     if len(comp_faces) <= 1:
-        return mesh, 0
+        return None, 0
 
     threshold = max(4, int(len(faces) * min_island_ratio))
     kept_face_indices: List[int] = []
@@ -106,10 +106,9 @@ def _remove_small_islands(mesh: trimesh.Trimesh, min_island_ratio: float) -> Tup
             removed += 1
 
     if not kept_face_indices or removed == 0:
-        return mesh, 0
+        return None, 0
 
-    cleaned = mesh.submesh([kept_face_indices], append=True)
-    return cleaned, removed
+    return sorted(kept_face_indices), removed
 
 
 def normalize_mesh_for_game(
@@ -122,8 +121,10 @@ def normalize_mesh_for_game(
     """Normalize mesh: remove tiny floating artifacts, scale to target_height, put pivot at bottom-center (Y=0)."""
     stats: Dict[str, Any] = {"removed_islands": 0}
 
-    if remove_floating_islands and len(mesh.faces) > 64:
-        mesh, removed = _remove_small_islands(mesh, min_island_ratio)
+    if remove_floating_islands:
+        keep, removed = _island_indices(mesh.faces, len(mesh.vertices), min_island_ratio)
+        if removed:
+            mesh = mesh.submesh([keep], append=True)
         stats["removed_islands"] = removed
 
     bounds = mesh.bounds
@@ -154,6 +155,96 @@ def normalize_mesh_for_game(
     stats["pivot"] = [0.0, 0.0, 0.0]
     stats["triangles"] = int(len(mesh.faces))
     return mesh, stats
+
+
+def optimize_glb(source: Path, target: Path) -> dict:
+    """Edit GLB in place in memory so skins, animation channels and textures survive."""
+    with source.open("rb") as stream:
+        _, _, _, length, _ = struct.unpack("<4sIII4s", stream.read(20))
+        doc = json.loads(stream.read(length))
+        size, kind = struct.unpack("<I4s", stream.read(8))
+        binary = bytearray(stream.read(size))
+    if kind != b"BIN\0" or len(binary) != size or len(doc["buffers"]) != 1:
+        raise ValueError("Tek bir gömülü GLB tamponu gerekiyor.")
+
+    def accessor(index, width):
+        acc = doc["accessors"][index]
+        view = doc["bufferViews"][acc["bufferView"]]
+        dtype = np.dtype({5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}[acc["componentType"]])
+        if "sparse" in acc or acc["type"] != ("SCALAR" if width == 1 else "VEC3"):
+            raise ValueError("Desteklenmeyen GLB veri biçimi.")
+        offset = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        stride = view.get("byteStride", width * dtype.itemsize)
+        if stride < width * dtype.itemsize or acc["count"] <= 0:
+            raise ValueError("Geçersiz GLB veri uzunluğu.")
+        return np.ndarray((acc["count"], width), dtype, binary, offset, (stride, dtype.itemsize)).copy()
+
+    def append_array(array, target_type, **metadata):
+        data = array.tobytes()
+        doc["bufferViews"].append(dict(buffer=0, byteOffset=len(binary), byteLength=len(data), target=target_type))
+        doc["accessors"].append(dict(bufferView=len(doc["bufferViews"]) - 1, count=len(array), **metadata))
+        binary.extend(data)
+        doc["buffers"][0]["byteLength"] = len(binary)
+        return len(doc["accessors"]) - 1
+
+    materials = doc.setdefault("materials", [])
+    removed = 0
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            if "material" not in prim:
+                prim["material"] = len(materials)
+                materials.append({})
+            if prim.get("mode", 4) != 4:
+                continue
+            positions = accessor(prim["attributes"]["POSITION"], 3)
+            indices = (accessor(prim["indices"], 1) if "indices" in prim else np.arange(len(positions)))
+            faces = indices.reshape(-1, 3)
+            # UV seams often duplicate vertices. Weld only for the connectivity test.
+            _, welded = np.unique(positions, axis=0, return_inverse=True)
+            keep, count = _island_indices(welded.reshape(-1)[faces], len(positions), 0.005)
+            if count:
+                removed += count
+                indices = faces[keep].astype("<u4").ravel()
+                prim["indices"] = append_array(indices, 34963, componentType=5125, type="SCALAR")
+                # Three.js frames all POSITION values, including unreferenced vertices.
+                # Keep skin, morph and UV indices stable without modifying shared accessors.
+                unused = np.ones(len(positions), dtype=bool)
+                unused[indices] = False
+                positions[unused] = positions[indices[0]]
+                prim["attributes"]["POSITION"] = append_array(
+                    positions.astype("<f4"), 34962, componentType=5126, type="VEC3",
+                    min=positions.min(axis=0).tolist(), max=positions.max(axis=0).tolist())
+    for material in materials:
+        pbr = material.setdefault("pbrMetallicRoughness", {})
+        pbr.update(metallicFactor=0.0, roughnessFactor=1.0)
+        pbr.pop("metallicRoughnessTexture", None)
+        for key in ("KHR_materials_clearcoat", "KHR_materials_specular", "KHR_materials_pbrSpecularGlossiness"):
+            material.get("extensions", {}).pop(key, None)
+
+    def save():
+        header = json.dumps(doc, separators=(",", ":")).encode()
+        header += b" " * (-len(header) % 4)
+        with target.open("wb") as stream:
+            stream.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(binary), len(header), b"JSON"))
+            stream.write(header)
+            stream.write(struct.pack("<I4s", len(binary), b"BIN\0"))
+            stream.write(binary)
+
+    # Compute bounds from retained triangles in world space, before wrapping scene roots.
+    if removed:
+        save()
+    geometry = load_trimesh(target if removed else source)
+    low, high = geometry.bounds
+    if not np.isfinite(geometry.bounds).all() or high[1] - low[1] <= 1e-6:
+        raise ValueError("Geçersiz model yüksekliği.")
+    scale = float(1.80 / (high[1] - low[1]))
+    center = (low + high) / 2
+    scene = doc["scenes"][doc.get("scene", 0)]
+    doc["nodes"].append(dict(children=scene["nodes"], rotation=[0, 1, 0, 0], scale=[scale] * 3,
+                             translation=[center[0] * scale, -low[1] * scale, center[2] * scale]))
+    scene["nodes"] = [len(doc["nodes"]) - 1]
+    save()
+    return dict(removed_islands=removed, flip_y_180=True, matte=True, target_height=1.8, pivot=[0, 0, 0])
 
 
 def build_demo_humanoid_glb(output_path: Path, rigged: bool = False) -> Dict[str, Any]:

@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 import shutil
+import re
+import ctypes
 import subprocess
 import sys
 import urllib.request
@@ -45,12 +47,20 @@ WHEEL_HASHES: Dict[str, str] = {
 }
 
 
+def redact(message: str, secret: str | None = None) -> str:
+    for token in (secret, os.getenv("HF_TOKEN")):
+        if token:
+            message = message.replace(token, "[gizli]")
+    return re.sub(r"hf_[a-zA-Z0-9]{8,}", "[gizli]", message)
+
+
 def _stream_cmd(
     cmd: list[str],
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     on_log: Optional[LogFn] = None,
 ) -> None:
+    secret = (env or os.environ).get("HF_TOKEN")
     proc = subprocess.Popen(
         [str(c) for c in cmd],
         cwd=str(cwd) if cwd else None,
@@ -63,12 +73,12 @@ def _stream_cmd(
     )
     assert proc.stdout is not None
     for line in proc.stdout:
-        text = line.rstrip()
+        text = redact(line.rstrip(), secret)
         if text and on_log:
             on_log(text)
     rc = proc.wait()
     if rc != 0:
-        raise RuntimeError(f"Komut hata koduyla çıktı ({rc}): {' '.join(map(str, cmd[:4]))}")
+        raise RuntimeError(f"{Path(cmd[0]).name} hata koduyla çıktı ({rc}).")
 
 
 def detect_gpu_tag() -> str:
@@ -82,7 +92,7 @@ def detect_gpu_tag() -> str:
             return {"75": "t4", "80": "a100", "89": "l4"}.get(sm, f"sm{sm}")
     except Exception:
         pass
-    return "l4"
+    return "unknown"
 
 
 def _legacy_frozen_towers_dir() -> Optional[Path]:
@@ -187,6 +197,7 @@ def _build_worker_env(
         }
     )
     env.pop("PYTHONPATH", None)
+    env.pop("HF_TOKEN", None)  # Only model downloads / inference need credentials.
     env.pop("STUDIO3D_TOKEN", None)
     if extra_cuda_dir is not None and extra_cuda_dir.exists():
         env["CUDA_HOME"] = str(extra_cuda_dir)
@@ -246,17 +257,22 @@ def ensure_gen_env(
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     check_stmt = "import torch,natten,cumesh,flex_gemm,o_voxel,nvdiffrast.torch; assert natten.HAS_LIBNATTEN"
 
+    def ready():
+        return ((repo_dir / "inference_mv.py").is_file()
+                and (engine != "trellis2" or (env_box / "trellis2_repo/trellis2/pipelines").is_dir())
+                and _python_ok(py, check_stmt, env))
+
     env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
 
     # 1. Already unpacked in current Colab VM?
-    if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
+    if ready():
         if engine != "trellis2" or _python_ok(py, "import flash_attn", env):
             return py, repo_dir, env
 
     # 2. Try fast ~20s tar.zst snapshot restore from Google Drive!
     if restore_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log):
         env = _build_worker_env(paths, env_box, "gen", extra_cuda_dir=cuda_dir, engine=engine)
-        if _python_ok(py, check_stmt, env) and (repo_dir / "inference_mv.py").exists():
+        if ready():
             if engine == "trellis2" and not _python_ok(py, "import flash_attn", env):
                 uv = _ensure_uv(on_log)
                 _stream_cmd(
@@ -311,13 +327,12 @@ def ensure_gen_env(
     ]
     _stream_cmd([uv, "pip", "install", "--python", str(py), *py_pkgs], env=env, on_log=on_log)
 
-    if engine == "trellis2" or gpu_tag in ("l4", "a100"):
-        if engine == "trellis2":
-            _stream_cmd(
-                [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
-                env=env,
-                on_log=on_log,
-            )
+    if engine == "trellis2":
+        _stream_cmd(
+            [uv, "pip", "install", "--python", str(py), "flash-attn>=2.8,<3", "--no-build-isolation", "--no-deps"],
+            env=env,
+            on_log=on_log,
+        )
 
     utils3d_whl = _download_cached(
         "https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl",
@@ -426,10 +441,15 @@ def _attach_rig_weight_links(paths: StudioPaths, rig_engine: str, repo_dir: Path
             if not link.exists():
                 link.symlink_to(drive_target, target_is_directory=True)
     else:
-        for sub in ("output", "data"):
-            drive_target = paths.models / "MakeItAnimatable" / sub
+        # GitHub source archives can already contain data/Mixamo as an empty submodule.
+        for parent, child in (("data", "Mixamo"), ("output", "best/new")):
+            base = repo_dir / parent
+            if base.is_symlink():  # Older snapshots linked the whole parent.
+                base.unlink()
+            link = base / child
+            drive_target = paths.models / "MakeItAnimatable" / parent / child
             drive_target.mkdir(parents=True, exist_ok=True)
-            link = repo_dir / sub
+            link.parent.mkdir(parents=True, exist_ok=True)
             if link.is_symlink():
                 link.unlink()
             elif link.is_dir() and not any(link.iterdir()):
@@ -439,7 +459,7 @@ def _attach_rig_weight_links(paths: StudioPaths, rig_engine: str, repo_dir: Path
 
 
 def _detach_rig_weight_links(rig_engine: str, repo_dir: Path) -> None:
-    subs = ("experiments", "models") if rig_engine == "skintokens" else ("output", "data")
+    subs = ("experiments", "models") if rig_engine == "skintokens" else ("output", "data", "output/best/new", "data/Mixamo")
     for sub in subs:
         link = repo_dir / sub
         if link.is_symlink():
@@ -454,6 +474,10 @@ def _rig_file_ok(path: Path) -> bool:
             return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
         except ValueError:
             return False
+    if path.suffix == ".fbx":
+        with path.open("rb") as stream:
+            prefix = stream.read(128).lstrip()
+        return path.stat().st_size > 1024 and prefix.startswith((b"Kaydara FBX Binary", b"; FBX"))
     if path.suffix in (".pth", ".ckpt"):
         with path.open("rb") as stream:
             magic = stream.read(2)
@@ -462,6 +486,32 @@ def _rig_file_ok(path: Path) -> bool:
             return zipfile.is_zipfile(path)
         return magic.startswith(b"\x80") and path.stat().st_size > 1024
     return path.stat().st_size > 1024
+
+
+def _model_env(paths, env):
+    token = paths.hf_token if paths.hf_token is not None else os.getenv("HF_TOKEN")
+    return {**env, "HF_TOKEN": token} if token else env
+
+
+def _ensure_headless_libs(on_log):
+    if not sys.platform.startswith("linux"):
+        return
+    packages = {"libGL.so.1": "libgl1", "libXi.so.6": "libxi6", "libXrender.so.1": "libxrender1",
+                "libXfixes.so.3": "libxfixes3", "libXext.so.6": "libxext6",
+                "libXxf86vm.so.1": "libxxf86vm1", "libSM.so.6": "libsm6", "libEGL.so.1": "libegl1"}
+    missing = []
+    for lib, package in packages.items():
+        try:
+            ctypes.CDLL(lib)
+        except OSError:
+            missing.append(package)
+    if missing:
+        try:
+            _stream_cmd(["apt-get", "update", "-qq"], on_log=on_log)
+            _stream_cmd(["apt-get", "install", "-y", "-qq", *missing], on_log=on_log)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("Blender bpy için eksik Linux kitaplıklarını kurun. "
+                               "apt-get update && apt-get install -y " + " ".join(missing)) from exc
 
 
 def _ensure_rig_weights(
@@ -482,8 +532,8 @@ def _ensure_rig_weights(
         checkpoints = [f"output/best/new/{name}.pth" for name in
                        ("bw", "bw_normal", "joints", "joints_coarse", "pose")]
         groups = [
-            ("jasongzy/Make-It-Animatable", "model", repo_dir, checkpoints),
             ("jasongzy/Mixamo", "dataset", repo_dir / "data/Mixamo", ["bones.fbx", "bones_vroid.fbx"]),
+            ("jasongzy/Make-It-Animatable", "model", repo_dir, checkpoints),
         ]
 
     for repo, kind, dest, names in groups:
@@ -498,10 +548,17 @@ def _ensure_rig_weights(
             f"snapshot_download({repo!r}, repo_type={kind!r}, allow_patterns={missing!r}, "
             f"local_dir={str(dest)!r}, force_download=True)"
         )
-        _stream_cmd([str(py), "-c", code], cwd=repo_dir, env=env, on_log=on_log)
+        hint = (f"{repo} indirilemedi. Bağlantıyı, Drive alanını ve 2. hücredeki HF_TOKEN okuma iznini kontrol edin.")
+        if repo == "jasongzy/Mixamo":
+            hint += (" https://huggingface.co/datasets/jasongzy/Mixamo sayfasında koşulları kabul edin "
+                     "ve aynı hesabın erişim izni olan tokenını kullanın.")
+        try:
+            _stream_cmd([str(py), "-c", code], cwd=repo_dir, env=_model_env(paths, env), on_log=on_log)
+        except RuntimeError as exc:
+            raise RuntimeError(hint) from exc
         failed = [name for name in missing if not _rig_file_ok(dest / name)]
         if failed:
-            raise RuntimeError(f"Incomplete {repo} weights: {failed}")
+            raise RuntimeError(f"Incomplete · Eksik dosyalar {failed}. {hint}")
 
 
 def ensure_rig_env(
@@ -510,6 +567,7 @@ def ensure_rig_env(
     """Prepare or restore isolated Python 3.11 environment for Make-It-Animatable or SkinTokens."""
     if rig_engine == "skintokens" and detect_gpu_tag() in ("t4", "sm75"):
         raise RuntimeError("SkinTokens requires SM80+ (T4/SM75 unsupported).")
+    _ensure_headless_libs(on_log)
     env_key = "rig_skintokens" if rig_engine == "skintokens" else "rig_mia"
     env_box = paths.envs_root / env_key
     venv_dir = env_box / "venv"
@@ -606,7 +664,11 @@ def ensure_rig_env(
             cwd=repo_dir, env=env, on_log=on_log,
         )
 
-    _stream_cmd([str(py), "-c", check_stmt], cwd=repo_dir, env=env, on_log=on_log)
+    try:
+        _stream_cmd([str(py), "-c", check_stmt], cwd=repo_dir, env=env, on_log=on_log)
+    except RuntimeError as exc:
+        raise RuntimeError("Rig ortamı açılamadı. Günlükte bpy için eksik .so dosyalarını "
+                           "ve PyTorch/CUDA sürümlerini kontrol edin.") from exc
 
     # Detach Drive weight symlinks before packing so snapshot holds ONLY code+venv (~1.8 GB)
     _detach_rig_weight_links(rig_engine, repo_dir)
@@ -627,6 +689,7 @@ def run_gen_worker(
     """Invoke gen_worker.py in the isolated generation virtualenv."""
     engine = options.get("engine", "pixal3d_mv")
     py, repo_dir, env = ensure_gen_env(paths, engine=engine, on_log=on_log)
+    env = _model_env(paths, env)
     worker_script = Path(__file__).resolve().parent / "gen_worker.py"
     payload = {
         "repo_dir": str(repo_dir),

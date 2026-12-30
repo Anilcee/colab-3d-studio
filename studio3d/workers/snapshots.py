@@ -216,6 +216,8 @@ def restore_env_snapshot(
             local_copy = stage / "archive"
             shutil.copyfile(archive, local_copy)
             if archive.name.endswith(".tar.zst"):
+                if not has_zstd_cli():
+                    raise RuntimeError("Snapshot için zstd kurulamadı.")
                 with subprocess.Popen(["unzstd", "-c", str(local_copy)], stdout=subprocess.PIPE) as proc:
                     _extract(proc.stdout, stage, env_key, target_dir)
                 if proc.returncode:
@@ -239,7 +241,7 @@ def restore_env_snapshot(
                     os.replace(backup, target_dir)
                 raise
     except Exception as exc:
-        _log(on_log, f"[Snapshot] Restore failed: {exc}")
+        _log(on_log, f"[Snapshot] Geri yükleme başarısız: {exc}")
         return False
 
     dt = time.monotonic() - t0

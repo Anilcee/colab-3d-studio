@@ -1,5 +1,6 @@
 """Tests for OpenCV Pre-Flight Multi-View Alignment and Post-Gen Auto-QA."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,6 @@ from PIL import Image, ImageDraw
 from studio3d.cv_tools import align_multiview_images, extract_foreground_mask, mask_bbox, run_post_gen_qa
 from studio3d.mesh_ops import build_demo_humanoid_glb, load_trimesh
 
-PATIKA_MEZARCI = Path(__file__).resolve().parent.parent / "PatikaMV" / "mezarci"
 
 
 def _make_synthetic_silhouette(height_px: int, y_offset: int, size: int = 512) -> Image.Image:
@@ -43,12 +43,13 @@ def test_align_fixes_vertical_and_scale_drift():
     assert max(bottoms) - min(bottoms) <= 4
 
 
-def test_align_and_qa_on_real_patika_mezarci(tmp_path: Path):
-    if not (PATIKA_MEZARCI / "front.png").exists():
-        return
+def test_align_and_qa_multiview(tmp_path: Path):
+    # Optional external fixture, with deterministic coverage on clean CI checkouts.
+    source = os.getenv("STUDIO3D_TEST_VIEWS")
     images = {
-        k: Image.open(PATIKA_MEZARCI / f"{k}.png").convert("RGBA")
-        for k in ("front", "right", "back")
+        k: (Image.open(Path(source) / f"{k}.png").convert("RGBA") if source
+            else _make_synthetic_silhouette(340 + i * 10, 50 + i * 5).convert("RGBA"))
+        for i, k in enumerate(("front", "right", "back"))
     }
     aligned = align_multiview_images(images, canvas_size=512)
     assert aligned.diagnostic_sheet.size[0] == 320 * 3

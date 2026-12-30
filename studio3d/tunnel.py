@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import queue
+import os
+import socket
+import time
+from contextlib import contextmanager
 import threading
 import platform
 import re
@@ -53,6 +57,48 @@ def ensure_cloudflared(bin_dir: Path, drive_cache_dir: Optional[Path] = None) ->
     return target
 
 
+def stop_tunnel(proc):
+    proc.terminate()
+    if hasattr(proc, "wait"):
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@contextmanager
+def local_server(app, preferred_port=8000):
+    """Reserve the actual loopback socket before starting Uvicorn, including fallback."""
+    import uvicorn
+
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", preferred_port))
+        except OSError:
+            sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                access_log=False, timeout_graceful_shutdown=3)
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        try:
+            thread.start()
+            for _ in range(200):
+                if server.started:
+                    break
+                if not thread.is_alive():
+                    raise RuntimeError("Sunucu başlatılamadı.")
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("Sunucu başlatma süresi doldu.")
+            yield port, thread
+        finally:
+            server.should_exit = True
+            if thread.is_alive():
+                thread.join()
+
+
 def start_cloudflared_tunnel(
     port: int,
     bin_dir: Path,
@@ -63,6 +109,7 @@ def start_cloudflared_tunnel(
     binary = ensure_cloudflared(bin_dir, drive_cache_dir=drive_cache_dir)
     proc = subprocess.Popen(
         [str(binary), "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "STUDIO3D_TOKEN")},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -94,7 +141,7 @@ def start_cloudflared_tunnel(
             raise RuntimeError("Cloudflared exited before publishing a URL.")
         return proc, url
     except BaseException:
-        proc.terminate()
+        stop_tunnel(proc)
         raise
 
 
