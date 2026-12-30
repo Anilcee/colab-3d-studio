@@ -50,15 +50,29 @@ def skeleton(rig):
 
 SHOULDERS = ("LeftShoulder", "RightShoulder")
 LEAKS = (*SHOULDERS, "LeftArm", "RightArm")
+# Universal anti-shear damping:
+# - Move jaw (Neck) and skull (Head) together as ONE rigid unit (rotate at Neck, lock Head=0 when Neck exists)
+#   so AI-rigged faces/mouths never shear between chin and forehead on ANY character.
+# - Gently damp clavicles so shoulders never tear into cheeks/jaw while arms swing 100% freely.
+UNIVERSAL_DAMPING = {
+    "LeftShoulder": 0.15,
+    "RightShoulder": 0.15,
+    "Spine2": 0.70,
+    "Neck": 0.45,
+    "Head": 0.0,
+}
 
 
 def clean_head_weights(weights, head, leaks):
-    """Only modify head-dominant vertices with an actual leak."""
-    w = weights.get(head, 0)
-    if w < .35 or w < max(weights.values()) or not any(weights.get(k, 0) for k in leaks):
+    """Only modify head/neck-dominant vertices with an actual shoulder/arm leak."""
+    head_ids = head if isinstance(head, (set, frozenset, tuple, list)) else ({head} if head is not None else set())
+    w = sum(weights.get(h, 0) for h in head_ids)
+    if w < .35 or w < max(weights.values(), default=0) or not any(weights.get(k, 0) for k in leaks):
         return weights
     kept = {k: v for k, v in weights.items() if k not in leaks}
     total = sum(kept.values())
+    if total <= 1e-8:
+        return weights
     return {k: v / total for k, v in kept.items()}
 
 
@@ -80,13 +94,13 @@ def prepare_weights(objects, rig, mapping):
             continue
         groups = obj.vertex_groups
         indices = {g.name: g.index for g in groups if g.name in deform}
-        head = indices.get(mapping.get("Head"))
+        head_group = {indices[mapping[k]] for k in ("Head", "Neck") if mapping.get(k) in indices}
         leaks = {indices[mapping[k]] for k in LEAKS if mapping.get(k) in indices}
-        rigid = {indices[mapping[k]] for k in ("Head", *SHOULDERS) if mapping.get(k) in indices}
+        rigid = {indices[mapping[k]] for k in ("Head", "Neck", *SHOULDERS) if mapping.get(k) in indices}
         valid = set(indices.values())
         for vertex in obj.data.vertices:
             weights = {g.group: g.weight for g in vertex.groups if g.group in valid}
-            updated = clean_head_weights(weights, head, leaks)
+            updated = clean_head_weights(weights, head_group, leaks)
             updated = rigid_armor_weights(updated, rigid)
             if updated is weights:
                 continue
@@ -229,6 +243,12 @@ def bake(src, dst, scene):
                 location = Vector((0, 0, 0))
                 if key:
                     q = Matrix(rotations[key].tolist()).to_quaternion().normalized()
+                    # Prevent face/jaw shear: when Neck exists, rotate the unified head at Neck and keep Head rigid.
+                    damp = UNIVERSAL_DAMPING.get(key)
+                    if key == "Head" and "Neck" not in matched:
+                        damp = 0.45
+                    if damp is not None:
+                        q = Quaternion().slerp(q, damp).normalized()
                     if key in previous and previous[key].dot(q) < 0:
                         q.negate()
                     previous[key] = q
