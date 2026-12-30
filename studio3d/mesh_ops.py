@@ -11,7 +11,7 @@ import numpy as np
 import trimesh
 
 
-def inspect_glb(path: Path) -> Dict[str, Any]:
+def inspect_glb(path: Path, *, for_bake: bool = False, source_only: bool = False) -> Dict[str, Any]:
     """Validate binary glTF 2.0 header and return triangle, mesh, skin, and animation metadata."""
     path = Path(path)
     with path.open("rb") as f:
@@ -39,7 +39,22 @@ def inspect_glb(path: Path) -> Dict[str, Any]:
     joints = len(skins[0].get("joints", [])) if skins else 0
     animations = [a.get("name", f"anim_{i}") for i, a in enumerate(data.get("animations", []))]
 
-    if triangles <= 0:
+    if for_bake:
+        for item in data.get("buffers", []) + data.get("images", []):
+            if "uri" in item and not item["uri"].startswith("data:"):
+                raise ValueError("Harici dosya bağlantısı içeren GLB desteklenmiyor.")
+        if source_only:
+            if not animations:
+                raise ValueError("Animasyon klibi bulunamadı.")
+            for clip in data["animations"]:
+                if not clip.get("channels") or not clip.get("samplers"):
+                    raise ValueError("Boş animasyon klibi.")
+                for channel in clip["channels"]:
+                    sampler = clip["samplers"][channel["sampler"]]
+                    for key in ("input", "output"):
+                        if data["accessors"][sampler[key]]["count"] < 1:
+                            raise ValueError("Boş animasyon verisi.")
+    if triangles <= 0 and not source_only:
         raise ValueError("GLB contains no triangles.")
 
     return {
@@ -157,8 +172,7 @@ def normalize_mesh_for_game(
     return mesh, stats
 
 
-def optimize_glb(source: Path, target: Path) -> dict:
-    """Edit GLB in place in memory so skins, animation channels and textures survive."""
+def _read_binary(source):
     with source.open("rb") as stream:
         _, _, _, length, _ = struct.unpack("<4sIII4s", stream.read(20))
         doc = json.loads(stream.read(length))
@@ -166,6 +180,22 @@ def optimize_glb(source: Path, target: Path) -> dict:
         binary = bytearray(stream.read(size))
     if kind != b"BIN\0" or len(binary) != size or len(doc["buffers"]) != 1:
         raise ValueError("Tek bir gömülü GLB tamponu gerekiyor.")
+    return doc, binary
+
+
+def _write_binary(target, doc, binary):
+    header = json.dumps(doc, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    with target.open("wb") as stream:
+        stream.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(binary), len(header), b"JSON"))
+        stream.write(header)
+        stream.write(struct.pack("<I4s", len(binary), b"BIN\0"))
+        stream.write(binary)
+
+
+def optimize_glb(source: Path, target: Path) -> dict:
+    """Edit GLB in place in memory so skins, animation channels and textures survive."""
+    doc, binary = _read_binary(source)
 
     def accessor(index, width):
         acc = doc["accessors"][index]
@@ -221,18 +251,9 @@ def optimize_glb(source: Path, target: Path) -> dict:
         for key in ("KHR_materials_clearcoat", "KHR_materials_specular", "KHR_materials_pbrSpecularGlossiness"):
             material.get("extensions", {}).pop(key, None)
 
-    def save():
-        header = json.dumps(doc, separators=(",", ":")).encode()
-        header += b" " * (-len(header) % 4)
-        with target.open("wb") as stream:
-            stream.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(binary), len(header), b"JSON"))
-            stream.write(header)
-            stream.write(struct.pack("<I4s", len(binary), b"BIN\0"))
-            stream.write(binary)
-
     # Compute bounds from retained triangles in world space, before wrapping scene roots.
     if removed:
-        save()
+        _write_binary(target, doc, binary)
     geometry = load_trimesh(target if removed else source)
     low, high = geometry.bounds
     if not np.isfinite(geometry.bounds).all() or high[1] - low[1] <= 1e-6:
@@ -243,7 +264,7 @@ def optimize_glb(source: Path, target: Path) -> dict:
     doc["nodes"].append(dict(children=scene["nodes"], rotation=[0, 1, 0, 0], scale=[scale] * 3,
                              translation=[center[0] * scale, -low[1] * scale, center[2] * scale]))
     scene["nodes"] = [len(doc["nodes"]) - 1]
-    save()
+    _write_binary(target, doc, binary)
     return dict(removed_islands=removed, flip_y_180=True, matte=True, target_height=1.8, pivot=[0, 0, 0])
 
 
@@ -465,3 +486,77 @@ def build_demo_humanoid_glb(output_path: Path, rigged: bool = False) -> Dict[str
         f.write(buf)
 
     return inspect_glb(output_path)
+
+
+def bake_demo_glb(source: Path, target: Path):
+    """Append authored keyframes to the selected skin, preserving mesh and textures."""
+    from studio3d.humanoid_map import map_humanoid
+
+    doc, binary = _read_binary(source)
+    nodes = doc["nodes"]
+    joints = doc["skins"][0]["joints"]
+    names = {i: nodes[i].get("name", f"bone_{i}") for i in joints}
+    parent = {c: i for i in joints for c in nodes[i].get("children", [])}
+    positions = {}
+    for i in joints:
+        pos = np.zeros(3)
+        j = i
+        for _ in joints:
+            pos += nodes[j].get("translation", [0, 0, 0])
+            if j not in parent:
+                break
+            j = parent[j]
+        positions[names[i]] = pos[[0, 2, 1]]
+    roles = map_humanoid({name: names.get(parent.get(i)) for i, name in names.items()}, positions)
+    indices = {name: i for i, name in names.items()}
+    hip = indices.get(roles.get("Hips"), joints[0])
+    if "matrix" in nodes[hip]:
+        raise ValueError("Demo için TRS biçiminde bir kalça eklemi gerekiyor.")
+
+    def append(values, kind):
+        arr = np.asarray(values, dtype="<f4")
+        views = doc["bufferViews"]
+        views.append(dict(buffer=0, byteOffset=len(binary), byteLength=arr.nbytes))
+        binary.extend(arr.tobytes())
+        acc = dict(bufferView=len(views) - 1, componentType=5126, count=len(arr), type=kind)
+        if kind == "SCALAR":
+            acc.update(min=[float(arr[0])], max=[float(arr[-1])])
+        doc["accessors"].append(acc)
+        return len(doc["accessors"]) - 1
+
+    doc["animations"] = []
+    for name, duration, heights, swing in (
+        ("Idle", 2, [0, .008, .018, .008, 0], 0),
+        ("Walk", 1, [0, .03, 0, .03, 0], .43),
+        ("Run", .6, [0, .075, 0, .075, 0], .76),
+        ("Jump", 1, [0, -.08, .38, -.06, 0], 0),
+    ):
+        times = append(np.linspace(0, duration, 5), "SCALAR")
+        samplers, channels = [], []
+
+        def track(index, path, values):
+            output = append(values, "VEC3" if path == "translation" else "VEC4")
+            channels.append(dict(sampler=len(samplers), target=dict(node=index, path=path)))
+            samplers.append(dict(input=times, output=output, interpolation="LINEAR"))
+
+        origin = np.array(nodes[hip].get("translation", [0, 0, 0]))
+        track(hip, "translation", [origin + [0, h, 0] for h in heights])
+        for side, sign in (("Left", 1), ("Right", -1)):
+            stride = np.array([1, 0, -1, 0, 1]) * swing * sign
+            angles = {"UpLeg": stride, "Arm": -stride, "Leg": np.maximum(0, np.roll(stride, 1))}
+            if name == "Jump":
+                angles = {"UpLeg": [0, -.42, -.65, -.32, 0], "Leg": [0, .8, .92, .62, 0],
+                          "Arm": [0, .36, -1.4, -.15, 0]}
+            if name == "Idle":
+                angles = {"Arm": [0, .03, 0, -.03, 0]}
+            for part, keys in angles.items():
+                idx = indices.get(roles.get(side + part))
+                if idx is None or "matrix" in nodes[idx]:
+                    continue
+                x, y, z, w = nodes[idx].get("rotation", [0, 0, 0, 1])
+                half = np.asarray(keys) / 2
+                c, s = np.cos(half), np.sin(half)
+                track(idx, "rotation", np.column_stack((x*c+w*s, y*c+z*s, z*c-y*s, w*c-x*s)))
+        doc["animations"].append(dict(name=name, channels=channels, samplers=samplers))
+    doc["buffers"][0]["byteLength"] = len(binary)
+    _write_binary(target, doc, binary)

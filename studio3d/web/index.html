@@ -155,6 +155,12 @@
         <button id="btn-rig" disabled class="w-full py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white">
           Seçili Modeli İskeletlendir
         </button>
+        <label class="block text-xs text-slate-400 pt-2">Özel animasyon paketi (.glb, isteğe bağlı)
+          <input id="anim-file" type="file" accept=".glb" class="mt-1 w-full text-xs file:rounded file:border-0 file:bg-slate-700 file:text-white file:p-1.5" />
+        </label>
+        <button id="btn-animate" disabled class="w-full py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white">
+          4. Gerçek Animasyon Göm (Bake GLB)
+        </button>
       </div>
 
       <div class="space-y-2 border-t border-slate-800 pt-3">
@@ -162,6 +168,7 @@
           <select id="glb-version" disabled class="flex-1 rounded bg-slate-950 border border-slate-700 px-2 py-1.5">
             <option value="glb">Orijinal GLB</option>
             <option value="rigged_glb">Rigged GLB</option>
+            <option value="animated_glb">Animated GLB</option>
           </select>
           <button id="btn-delete" disabled class="px-2 rounded text-rose-300 hover:bg-rose-950 disabled:text-slate-600">Galeriden sil</button>
         </div>
@@ -202,15 +209,7 @@
       </div>
 
       <!-- Bottom Animation Test Bar (Visible when rigged) -->
-      <div id="anim-bar" class="hidden absolute bottom-4 left-1/2 -translate-x-1/2 bg-slate-900/90 backdrop-blur border border-slate-700 rounded-xl px-3 py-2 flex items-center gap-2 shadow-2xl whitespace-nowrap">
-        <span class="text-[11px] font-semibold text-emerald-400 pr-1">Test Animasyonu:</span>
-        <button data-anim="rest" class="anim-btn px-2.5 py-1 rounded text-xs bg-sky-600 text-white whitespace-nowrap">A-Pose</button>
-        <button data-anim="idle" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Idle</button>
-        <button data-anim="walk" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Walk</button>
-        <button data-anim="run" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Run</button>
-        <button data-anim="jump" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Jump</button>
-        <button data-anim="wave" class="anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200">Wave</button>
-      </div>
+      <div id="anim-bar" class="hidden absolute bottom-4 left-1/2 -translate-x-1/2 bg-slate-900/90 backdrop-blur border border-slate-700 rounded-xl px-3 py-2 flex items-center gap-2 shadow-2xl max-w-[95%] overflow-x-auto text-xs text-slate-200"></div>
     </section>
 
     <!-- RIGHT PANE: OpenCV QA Diagnostics & Asset Gallery -->

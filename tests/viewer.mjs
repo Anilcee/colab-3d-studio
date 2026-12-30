@@ -19,11 +19,32 @@ Object.assign(viewer, {
   loader: { loadAsync: () => new Promise(done => { resolve = done; }) },
 });
 let stopped = false;
-viewer.mixer = { stopAllAction() { stopped = true; }, uncacheRoot(r) { assert.equal(r, root); } };
-viewer.setAnimation('walk');
+globalThis.THREE = { LoopOnce: 1, LoopRepeat: 2 };
+const actions = new Map();
+viewer.clips = [{ name: 'Walk' }, { name: 'Jump' }];
+viewer.mixer = {
+  stopAllAction() { stopped = true; },
+  uncacheRoot(r) { assert.equal(r, root); },
+  clipAction(clip) {
+    const action = {
+      reset() { return this; }, setEffectiveWeight() { return this; },
+      setEffectiveTimeScale() { return this; }, play() { this.playing = true; },
+      setLoop(mode) { this.mode = mode; },
+      crossFadeTo(next, seconds) { this.fade = [next, seconds]; },
+    };
+    actions.set(clip.name, action);
+    return action;
+  },
+};
+viewer.setAnimation(0);
+viewer.setAnimation(1);
+assert.equal(actions.get('Walk').mode, THREE.LoopRepeat);
+assert.equal(actions.get('Jump').mode, THREE.LoopOnce);
+assert.deepEqual(actions.get('Walk').fade, [actions.get('Jump'), 0.25]);
+assert.equal(stopped, false);
+viewer.setAnimation(-1);
 assert.ok(stopped);
-assert.equal(viewer.mixer, null);
-assert.equal(viewer.activeAnim, 'walk');
+assert.equal(viewer.currentAction, null);
 const pending = viewer.loadGLB('old.glb');
 assert.equal(released, 4);
 viewer.clear();
@@ -86,3 +107,6 @@ globalThis.confirm = () => true;
 await element('btn-delete').onclick();
 assert.equal(deleted, true);
 assert.equal(loaded.at(-1), null);
+await ui.selectAsset({ ...original, urls: { ...original.urls, animated_glb: 'animated.glb' } });
+assert.equal(element('btn-download-glb').href, 'animated.glb');
+assert.equal(loaded.at(-1), 'animated.glb');

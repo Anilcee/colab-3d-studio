@@ -210,6 +210,7 @@ function subscribeJob(jobId, onComplete) {
         setStatusPill('Tamamlandı', 'done');
         el('btn-generate').disabled = false;
         el('btn-rig').disabled = !selectedAsset;
+        el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
         await onComplete(data.result).catch(err => appendLog(err.message));
         return;
       }
@@ -220,6 +221,7 @@ function subscribeJob(jobId, onComplete) {
         if (data.error) appendLog(`HATA: ${data.error}`);
         el('btn-generate').disabled = false;
         el('btn-rig').disabled = !selectedAsset;
+        el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
         return;
       }
     } catch (err) {
@@ -289,12 +291,54 @@ async function runRig() {
   }
 }
 
-async function selectAsset(asset, version = asset.urls.rigged_glb ? 'rigged_glb' : 'glb') {
+el('btn-animate').onclick = async () => {
+  if (!selectedAsset?.urls.rigged_glb) return;
+  const fd = new FormData();
+  fd.append('asset_id', selectedAsset.asset_id);
+  const file = el('anim-file').files[0];
+  if (file) fd.append('anim_file', file);
+  el('btn-animate').disabled = true;
+  setStatusPill('Animasyon gömülüyor…', 'running');
+  try {
+    const res = await fetch('/api/animate', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Animasyon başlatılamadı');
+    el('anim-file').value = '';
+    subscribeJob(data.job_id, async manifest => refreshGallery(manifest.asset_id));
+  } catch (err) {
+    appendLog('HATA: ' + err.message);
+    setStatusPill('Hata', 'error');
+    el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
+  }
+};
+
+function showClips(bar, clips) {
+  bar.replaceChildren();
+  bar.classList.remove('hidden');
+  if (!clips?.length) {
+    bar.textContent = "Gerçek animasyon için soldan 'Animasyon Göm (Bake GLB)' butonuna bas";
+    return;
+  }
+  const buttons = ['Rest / Bind', ...clips].map((label, i) => {
+    const btn = addText(bar, 'button', 'shrink-0 rounded px-2.5 py-1 hover:bg-slate-700', label);
+    btn.classList.toggle('bg-sky-600', i === 0);
+    btn.onclick = () => {
+      viewer.setAnimation(i - 1);
+      buttons.forEach(b => b.classList.toggle('bg-sky-600', b === btn));
+    };
+    return btn;
+  });
+}
+
+async function selectAsset(asset, version = asset.urls.animated_glb ? 'animated_glb' : asset.urls.rigged_glb ? 'rigged_glb' : 'glb') {
   const picker = el('glb-version');
+  for (const opt of picker.options || []) opt.disabled = !asset.urls[opt.value];
   picker.value = version;
-  picker.disabled = !asset.urls.rigged_glb || asset.urls.rigged_glb === asset.urls.glb;
+  picker.disabled = !asset.urls.animated_glb && (!asset.urls.rigged_glb || asset.urls.rigged_glb === asset.urls.glb);
+  el('btn-animate').disabled = !asset.urls.rigged_glb;
+  el('anim-bar').classList.add('hidden');
   el('btn-delete').disabled = false;
-  el('btn-optimize').disabled = false;
+  el('btn-optimize').disabled = version === 'animated_glb';
   selectedAsset = asset;
   el('qa-score-badge').textContent = '';
   el('qa-score-badge').classList.add('hidden');
@@ -302,7 +346,7 @@ async function selectAsset(asset, version = asset.urls.rigged_glb ? 'rigged_glb'
   el('btn-rig').disabled = false;
 
   const glbUrl = asset.urls[version];
-  el('hud-name').textContent = `${asset.name}${version === 'rigged_glb' ? ' (Rigged)' : ''}`;
+  el('hud-name').textContent = `${asset.name}${version === 'animated_glb' ? ' (Animated)' : version === 'rigged_glb' ? ' (Rigged)' : ''}`;
   const dl = el('btn-download-glb');
   dl.href = glbUrl;
   dl.classList.remove('hidden');
@@ -316,11 +360,10 @@ async function selectAsset(asset, version = asset.urls.rigged_glb ? 'rigged_glb'
   if (stats.boneCount > 0) {
     bonesHud.textContent = `${stats.boneCount} kemik`;
     bonesHud.classList.remove('hidden');
-    animBar.classList.remove('hidden');
   } else {
     bonesHud.classList.add('hidden');
-    animBar.classList.add('hidden');
   }
+  if (stats.boneCount || stats.clips?.length) showClips(animBar, stats.clips);
 
   // Update QA diagnostics panel
   el('qa-placeholder').classList.add('hidden');
@@ -391,7 +434,7 @@ el('btn-delete').onclick = async () => {
     if (selectedAsset?.asset_id === asset.asset_id) {
       selectedAsset = null;
       viewer.clear();
-      for (const id of ['btn-delete', 'btn-rig', 'btn-optimize', 'glb-version']) el(id).disabled = true;
+      for (const id of ['btn-delete', 'btn-animate', 'btn-rig', 'btn-optimize', 'glb-version']) el(id).disabled = true;
       for (const id of ['btn-download-glb', 'hud-bones', 'anim-bar', 'qa-score-badge', 'qa-metrics',
         'img-review', 'img-heatmap', 'img-preflight', 'review-legend', 'heatmap-legend']) el(id).classList.add('hidden');
       el('qa-placeholder').classList.remove('hidden');
@@ -459,16 +502,6 @@ el('tog-grid').addEventListener('click', (e) => {
   viewer.setGridVisible(on);
   e.target.classList.toggle('bg-sky-600/80', on);
   e.target.classList.toggle('text-white', on);
-});
-
-document.querySelectorAll('.anim-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.anim-btn').forEach((b) => {
-      b.className = 'anim-btn px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200';
-    });
-    btn.className = 'anim-btn px-2.5 py-1 rounded text-xs bg-sky-600 text-white';
-    viewer.setAnimation(btn.dataset.anim);
-  });
 });
 
 el('btn-preflight').addEventListener('click', runPreflight);

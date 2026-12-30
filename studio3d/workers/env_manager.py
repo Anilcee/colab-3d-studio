@@ -734,3 +734,37 @@ def run_rig_worker(
         "rig_engine": rig_engine,
     }
     _stream_cmd([str(py), "-u", str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)
+
+
+def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
+                       anim_file: Optional[Path] = None, on_log: Optional[LogFn] = None) -> None:
+    """Reuse a live Blender interpreter. Never bootstrap a rig environment here."""
+    exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    for key in ("rig_skintokens", "rig_mia"):
+        box = paths.envs_root / key
+        for venv in (box / "venv", paths.envs_root / f"venv_{key}", paths.venvs / f"venv_{key}",
+                     paths.local_scratch / f"venv_{key}", Path("/content") / f"venv_{key}"):
+            py = venv / exe
+            if not py.is_file():
+                continue
+            env = _build_worker_env(paths, box, key) if venv.parent == box else dict(os.environ)
+            for variable in ("PYTHONPATH", "HF_TOKEN", "STUDIO3D_TOKEN"):
+                env.pop(variable, None)
+            if _python_ok(py, "import bpy", env):
+                break
+        else:
+            continue
+        break
+    else:
+        raise RuntimeError("bpy içeren hazır SkinTokens veya MIA rig ortamı bulunamadı.")
+
+    sources = [anim_file] if anim_file else [
+        _download_cached(
+            f"https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/{name}.glb",
+            paths.models / "Animations" / f"{name}.glb", on_log)
+        for name in ("Soldier", "Xbot")
+    ]
+    payload = dict(target=str(input_glb.resolve()), output=str(output_glb.resolve()),
+                   sources=[str(path.resolve()) for path in sources])
+    script = Path(__file__).resolve().with_name("animation_worker.py")
+    _stream_cmd([str(py), "-u", str(script), json.dumps(payload)], env=env, on_log=on_log)

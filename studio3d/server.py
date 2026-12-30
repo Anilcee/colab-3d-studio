@@ -32,7 +32,7 @@ from PIL import Image
 
 from studio3d.config import DEFAULT_MV_ANGLES, PROFILES, QUALITY_PRESETS, StudioPaths, detect_paths, safe_name
 from studio3d.cv_tools import align_multiview_images, run_post_gen_qa
-from studio3d.mesh_ops import build_demo_humanoid_glb, inspect_glb, load_trimesh, optimize_glb
+from studio3d.mesh_ops import bake_demo_glb, build_demo_humanoid_glb, inspect_glb, load_trimesh, optimize_glb
 from studio3d.review import generate_review_sheet
 from studio3d.workers.env_manager import redact
 from studio3d.workers.snapshots import list_snapshot_statuses
@@ -49,7 +49,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 @dataclass
 class JobState:
     job_id: str
-    kind: str  # "generate" | "rig"
+    kind: str  # "generate" | "rig" | "animate"
     status: str = "queued"
     asset_id: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -528,13 +528,16 @@ def create_app(
 
         return asset_dir, manifest, src_glb
 
+    def check_asset_idle(asset_id):
+        if any(j.asset_id == asset_id and j.status in ("running", "queued")
+               for j in manager.jobs.copy().values()):
+            raise HTTPException(409, "Bu model için bekleyen veya çalışan bir iş var.")
+
     @app.delete("/api/assets/{asset_id}")
     def delete_asset(asset_id: str):
         with assets_lock:
             directory, _, _ = resolve_asset(asset_id)
-            if any(j.asset_id == asset_id and j.status in ("running", "queued")
-                   for j in manager.jobs.copy().values()):
-                raise HTTPException(409, "Bu model için bekleyen veya çalışan bir iş var.")
+            check_asset_idle(asset_id)
             shutil.rmtree(directory)
         return {"deleted": asset_id}
 
@@ -603,6 +606,8 @@ def create_app(
                     raise RuntimeError("Rigging output missing skin/bone weights.")
 
             duration = round(time.monotonic() - t0, 2)
+            manifest.pop("animated_file", None)
+            manifest.pop("animations", None)
             manifest["rigged_file"] = dest_glb.name
             manifest["rig_engine"] = rig_engine
             manifest["rig_info"] = rig_info
@@ -616,7 +621,72 @@ def create_app(
         with assets_lock:
             asset_dir, manifest, src_glb = resolve_asset(asset_id)
             manifest_path = asset_dir / "manifest.json"
+            check_asset_idle(asset_id)
             state = manager.submit("rig", run_rig_task, asset_id=asset_id)
+        return {"job_id": state.job_id, "status": state.status}
+
+    @app.post("/api/animate")
+    def start_animate(asset_id: str = Form(...), anim_pack: str = Form("standard"),
+                      anim_file: Optional[UploadFile] = File(None)):
+        if anim_pack != "standard" and not (anim_pack == "custom" and anim_file):
+            raise HTTPException(400, "Geçersiz animasyon paketi.")
+        if anim_file:
+            if not (anim_file.filename or "").lower().endswith(".glb"):
+                raise HTTPException(400, "Animasyon paketi .glb olmalı.")
+            if not anim_file.size or anim_file.size > MAX_GLB_BYTES:
+                raise HTTPException(413, "Animasyon paketi boş veya çok büyük.")
+        use_demo = not anim_file and (paths.demo_mode or not _detect_gpu()["available"])
+
+        def cleanup():
+            shutil.rmtree(staged, ignore_errors=True)
+
+        def run(job):
+            try:
+                output = staged / "baked.glb"
+                if use_demo:
+                    job.append("Demo · Idle, Walk, Run, Jump")
+                    bake_demo_glb(rig, output)
+                else:
+                    from studio3d.workers.env_manager import run_animate_worker
+                    job.append("Blender · Hareketler iskelete aktarılıyor (30 FPS)")
+                    run_animate_worker(paths, rig, output, custom, on_log=job.append)
+                info = inspect_glb(output, for_bake=True, source_only=True)
+                if not info["rigged"] or not info["triangles"] or not info["animations"]:
+                    raise ValueError("Animasyonlu rig doğrulanamadı.")
+                dest = folder / f"{safe_name(manifest['name'])}_{job.job_id}_animated.glb"
+                manifest.update(animated_file=dest.name, animations=info["animations"])
+                with assets_lock:
+                    shutil.copyfile(output, dest)
+                    tmp = folder / f".{job.job_id}.json"
+                    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp.replace(folder / "manifest.json")
+                job.append(f"{len(info['animations'])} klip gömüldü.")
+                return manifest
+            finally:
+                cleanup()
+
+        staged = Path(tempfile.mkdtemp(dir=paths.jobs_cache))
+        custom = staged / "custom.glb" if anim_file else None
+        try:
+            if anim_file:
+                with custom.open("wb") as f:
+                    shutil.copyfileobj(anim_file.file, f)
+                inspect_glb(custom, for_bake=True, source_only=True)
+            with assets_lock:
+                folder, manifest, _ = resolve_asset(asset_id)
+                rig = folder / manifest.get("rigged_file", "")
+                if not rig.is_file() or not rig.resolve().is_relative_to(folder):
+                    raise HTTPException(400, "Önce modeli iskeletlendirin.")
+                if not inspect_glb(rig, for_bake=True)["rigged"]:
+                    raise HTTPException(400, "Geçerli rig bulunamadı.")
+                check_asset_idle(asset_id)
+                state = manager.submit("animate", run, cleanup=cleanup, asset_id=asset_id)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            cleanup()
+            raise HTTPException(400, f"Geçersiz GLB: {exc}") from exc
+        except Exception:
+            cleanup()
+            raise
         return {"job_id": state.job_id, "status": state.status}
 
     @app.post("/api/jobs/{job_id}/cancel")
@@ -679,6 +749,9 @@ def create_app(
                 data["asset_id"] = folder
                 data["urls"] = {
                     "glb": f"/api/files/{folder}/{data['glb_file']}",
+                    "animated_glb": (
+                        f"/api/files/{folder}/{data['animated_file']}" if data.get("animated_file") else None
+                    ),
                     "rigged_glb": (
                         f"/api/files/{folder}/{data['rigged_file']}"
                         if data.get("rigged_file")
