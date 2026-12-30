@@ -574,21 +574,36 @@ def ensure_rig_env(
     repo_dir = env_box / "repo"
     py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     check_stmt = (
-        "import torch,bpy,flash_attn" if rig_engine == "skintokens" else "import torch,bpy,trimesh,pytorch3d,torch_cluster,gradio,spaces"
+        "import torch,bpy,flash_attn,scipy" if rig_engine == "skintokens" else "import torch,bpy,trimesh,pytorch3d,torch_cluster,gradio,spaces"
     )
     entry_file = "demo.py" if rig_engine == "skintokens" else "app.py"
 
     env = _build_worker_env(paths, env_box, env_key)
 
+    def _patch_skintokens_scipy() -> bool:
+        if rig_engine != "skintokens" or not (repo_dir / entry_file).exists():
+            return False
+        if not _python_ok(py, "import torch,bpy,flash_attn", env):
+            return False
+        uv_bin = _ensure_uv(on_log)
+        if on_log:
+            on_log("SkinTokens ortamına eksik scipy paketi ekleniyor (~2 sn)...")
+        _stream_cmd([uv_bin, "pip", "install", "--python", str(py), "scipy"], env=env, on_log=on_log)
+        if not _python_ok(py, check_stmt, env):
+            return False
+        _detach_rig_weight_links(rig_engine, repo_dir)
+        save_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log)
+        return True
+
     # 1. Already unpacked in current Colab VM?
-    if _python_ok(py, check_stmt, env) and (repo_dir / entry_file).exists():
+    if (repo_dir / entry_file).exists() and (_python_ok(py, check_stmt, env) or _patch_skintokens_scipy()):
         _ensure_rig_weights(paths, rig_engine, py, repo_dir, env, on_log)
         return py, repo_dir, env
 
     # 2. Try ~15-20s tar.zst snapshot restore from Google Drive!
     if restore_env_snapshot(paths.envs_root, env_key, paths.snapshots, on_log=on_log):
         env = _build_worker_env(paths, env_box, env_key)
-        if _python_ok(py, check_stmt, env) and (repo_dir / entry_file).exists():
+        if (repo_dir / entry_file).exists() and (_python_ok(py, check_stmt, env) or _patch_skintokens_scipy()):
             _ensure_rig_weights(paths, rig_engine, py, repo_dir, env, on_log)
             return py, repo_dir, env
 
@@ -628,7 +643,7 @@ def ensure_rig_env(
                 "-r", str(repo_dir / "requirements.txt"),
                 "torch==2.7.0", "torchvision==0.22.0",
                 "transformers==4.57.3", "diffusers==0.37.1",
-                "packaging", "ninja", "wheel", "setuptools", "psutil", "numpy<2.3", "trimesh",
+                "packaging", "ninja", "wheel", "setuptools", "psutil", "numpy<2.3", "trimesh", "scipy",
             ],
             cwd=repo_dir,
             env=env,
