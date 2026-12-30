@@ -8,7 +8,28 @@ from studio3d.humanoid_map import map_humanoid, role
 from studio3d.mesh_ops import _read_binary, bake_demo_glb, build_demo_humanoid_glb, inspect_glb
 from studio3d.server import create_app
 from studio3d.workers.animation_worker import (bind_alignment, clean_head_weights,
+                                               ground_hip_z_shift, is_airborne_clip,
                                                local_rotations, rigid_armor_weights)
+
+
+def test_walk_grounding_prevents_floating_and_sinking():
+    rest_low = -0.3919  # Granit centered-origin ToeBase Z
+    assert not is_airborne_clip("Walk")
+    assert not is_airborne_clip("walk")
+    assert not is_airborne_clip("Idle")
+    assert not is_airborne_clip("Run")
+    assert is_airborne_clip("Jump")
+    assert is_airborne_clip("fall_loop")
+
+    # Grounded Walk: whether the animated foot drifts above or below rest_low,
+    # z_shift pulls/pushes it directly back to rest_low (zero floating or sinking).
+    for animated_low in (-0.52, -0.3919, -0.15, 0.25):
+        shift = ground_hip_z_shift(animated_low, rest_low, airborne=False)
+        assert np.isclose(animated_low + shift, rest_low)
+
+    # Airborne Jump: prevents sinking below rest_low, preserves upward jump arc.
+    assert np.isclose(ground_hip_z_shift(-0.50, rest_low, airborne=True), rest_low - (-0.50))
+    assert ground_hip_z_shift(-0.10, rest_low, airborne=True) == 0.0
 
 
 def test_rigid_armor_weights():

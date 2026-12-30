@@ -171,6 +171,20 @@ def local_rotations(motion, facing, corrections, ancestors, axes):
     return local
 
 
+AIRBORNE_KEYWORDS = ("jump", "fall", "fly", "hop", "leap", "air")
+
+
+def is_airborne_clip(name):
+    lower = (name or "").lower()
+    return any(keyword in lower for keyword in AIRBORNE_KEYWORDS)
+
+
+def ground_hip_z_shift(low, rest_low, airborne=False):
+    """Return world-Z hip shift to keep feet planted at rest_low (or above it for jumps)."""
+    delta = rest_low - low
+    return max(0.0, delta) if airborne else delta
+
+
 def bake(src, dst, scene):
     import bpy
     from mathutils import Matrix, Quaternion, Vector
@@ -201,6 +215,8 @@ def bake(src, dst, scene):
     bones = sorted(dst.pose.bones, key=lambda b: len(b.parent_recursive))
     feet = [dst.pose.bones[dm[s + part]] for s in ("Left", "Right")
             for part in ("Foot", "ToeBase") if s + part in dm]
+    rest_low = min(((dst.matrix_world @ b.bone.matrix_local @ Vector((0, y, 0))).z
+                    for b in feet for y in (0, b.bone.length)), default=0.0)
     hips = dst.pose.bones[dm["Hips"]]
     data = src.animation_data
     if not data:
@@ -269,10 +285,14 @@ def bake(src, dst, scene):
                 strict_basis = Matrix.LocRotScale(location, q, bone.scale)
                 poses[bone.name] = bone.bone.convert_local_to_pose(strict_basis, local, **args)
 
-            low = min(((dst.matrix_world @ poses[b.name] @ Vector((0, y, 0))).z
-                       for b in feet for y in (0, b.bone.length)), default=0)
+            if feet:
+                low = min((dst.matrix_world @ poses[b.name] @ Vector((0, y, 0))).z
+                          for b in feet for y in (0, b.bone.length))
+                z_shift = ground_hip_z_shift(low, rest_low, airborne=is_airborne_clip(name))
+            else:
+                z_shift = 0.0
             hip_pose = poses[hips.name].copy()
-            hip_pose.translation += inverse.to_3x3() @ Vector((0, 0, max(0, -low)))
+            hip_pose.translation += inverse.to_3x3() @ Vector((0, 0, z_shift))
             args = {}
             if hips.parent:
                 args = dict(parent_matrix=poses[hips.parent.name],

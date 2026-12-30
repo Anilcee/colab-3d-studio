@@ -200,6 +200,16 @@
         </div>
       </div>
 
+      <!-- Active Job Progress Banner (Visible while any job is running/queued) -->
+      <div id="viewport-job-banner" class="hidden absolute top-14 left-1/2 -translate-x-1/2 z-20 max-w-[90%] bg-slate-900/95 backdrop-blur border border-sky-500/70 rounded-xl px-4 py-2.5 shadow-2xl flex items-center gap-3 text-xs">
+        <span id="viewport-job-spinner" class="w-3.5 h-3.5 rounded-full border-2 border-sky-400 border-t-transparent animate-spin shrink-0"></span>
+        <div class="min-w-0">
+          <div id="viewport-job-title" class="font-semibold text-sky-200 truncate">İşlem çalışıyor...</div>
+          <div id="viewport-job-detail" class="text-[11px] text-slate-300 truncate max-w-md">Başlatılıyor...</div>
+        </div>
+        <button id="viewport-job-cancel" class="hidden shrink-0 px-2 py-1 rounded bg-rose-900/80 hover:bg-rose-800 text-rose-200 border border-rose-700 text-[11px]">İptal</button>
+      </div>
+
       <!-- Top-Right Viewport Controls -->
       <div class="absolute top-3 right-3 flex items-center gap-1.5">
         <button id="tog-wire" class="px-2.5 py-1.5 rounded-lg text-xs bg-slate-900/85 hover:bg-slate-800 border border-slate-700 text-slate-300">Wireframe</button>

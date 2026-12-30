@@ -40,6 +40,25 @@ function setStatusPill(text, tone = 'neutral') {
   pill.className = `text-[10px] px-1.5 py-0.5 rounded ${styles[tone] || styles.neutral}`;
 }
 
+function setViewportBanner(visible, title = '', detail = '', tone = 'running') {
+  const banner = el('viewport-job-banner');
+  if (!banner) return;
+  if (!visible) {
+    banner.classList.add('hidden');
+    el('viewport-job-cancel')?.classList.add('hidden');
+    return;
+  }
+  banner.classList.remove('hidden');
+  el('viewport-job-title').textContent = title || 'İşlem çalışıyor...';
+  el('viewport-job-detail').textContent = detail || 'Sunucu yanıtı bekleniyor...';
+  const isWarning = tone === 'warning';
+  banner.classList.toggle('border-sky-500/70', !isWarning);
+  banner.classList.toggle('border-rose-500/80', isWarning);
+  el('viewport-job-title').classList.toggle('text-sky-200', !isWarning);
+  el('viewport-job-title').classList.toggle('text-rose-300', isWarning);
+  el('viewport-job-spinner').classList.toggle('hidden', isWarning);
+}
+
 function switchQaTab(name) {
   document.querySelectorAll('.qa-tab').forEach((btn) => {
     const active = btn.dataset.qatab === name;
@@ -176,38 +195,53 @@ async function runPreflight() {
   }
 }
 
-function subscribeJob(jobId, onComplete) {
+function subscribeJob(jobId, onComplete, jobLabel = 'İşlem çalışıyor...') {
   const cancel = addText(el('queued-jobs'), 'button', 'hidden hover:underline', 'Bekleyen işi iptal et · ' + jobId);
-  cancel.onclick = async () => {
+  const bannerCancel = el('viewport-job-cancel');
+  const doCancel = async () => {
     cancel.disabled = true;
+    if (bannerCancel) bannerCancel.disabled = true;
     try {
       const response = await fetch('/api/jobs/' + jobId + '/cancel', { method: 'POST' });
       if (!response.ok) throw new Error((await response.json()).detail);
     } catch (err) {
       appendLog(err.message);
       cancel.disabled = false;
+      if (bannerCancel) bannerCancel.disabled = false;
     }
   };
+  cancel.onclick = doCancel;
+  if (bannerCancel) {
+    bannerCancel.disabled = false;
+    bannerCancel.onclick = doCancel;
+  }
   let printed = 0;
   let active = true;
+  let consecutiveErrors = 0;
+  setViewportBanner(true, jobLabel, 'İşlem kuyruğa alındı...');
 
   const poll = async () => {
     if (!active) return;
     try {
       const res = await fetch(`/api/jobs/${jobId}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      consecutiveErrors = 0;
       const data = await res.json();
-      cancel.classList.toggle('hidden', data.status !== 'queued');
+      const isQueued = data.status === 'queued';
+      cancel.classList.toggle('hidden', !isQueued);
+      bannerCancel?.classList.toggle('hidden', !isQueued);
       if (['done', 'error', 'cancelled'].includes(data.status)) cancel.remove();
       const logs = data.logs || [];
       for (let i = printed; i < logs.length; i++) {
         appendLog(logs[i]);
       }
       printed = logs.length;
+      const lastLine = [...logs].reverse().find((line) => line && line.trim()) || (isQueued ? 'Sırada bekliyor...' : 'Çalışıyor...');
 
       if (data.status === 'done') {
         active = false;
         setStatusPill('Tamamlandı', 'done');
+        setViewportBanner(false);
         el('btn-generate').disabled = false;
         el('btn-rig').disabled = !selectedAsset;
         el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
@@ -216,6 +250,7 @@ function subscribeJob(jobId, onComplete) {
       }
       if (data.status === 'error' || data.status === 'cancelled') {
         active = false;
+        setViewportBanner(false);
         if (data.status === 'cancelled') setStatusPill('İptal edildi');
         else setStatusPill('Hata', 'error');
         if (data.error) appendLog(`HATA: ${data.error}`);
@@ -224,9 +259,18 @@ function subscribeJob(jobId, onComplete) {
         el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
         return;
       }
+      setViewportBanner(true, isQueued ? `${jobLabel} (Sırada)` : jobLabel, lastLine, 'running');
     } catch (err) {
-      // Transient tunnel hiccup: keep polling instead of freezing silently
+      consecutiveErrors += 1;
       appendLog(`(Bağlantı yenileniyor: ${err.message})`);
+      if (consecutiveErrors >= 3) {
+        setViewportBanner(
+          true,
+          `Colab bağlantısı yanıt vermiyor (${err.message})`,
+          'Colab sekmesini kontrol et; sunucu durduysa 3. hücreyi yeniden başlat.',
+          'warning',
+        );
+      }
     }
     setTimeout(poll, 1500);
   };
@@ -252,19 +296,26 @@ async function runGenerate() {
     if (f) fd.append(k, f);
   }
 
+  const modelName = el('inp-name').value || 'character';
   el('btn-generate').disabled = true;
   el('log-console').textContent = '';
   setStatusPill('Üretiliyor...', 'running');
+  setViewportBanner(true, `3D Model Üretiliyor · ${modelName}`, 'Görseller gönderiliyor...');
   try {
     const res = await fetch('/api/generate', { method: 'POST', body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Üretim başlatılamadı');
-    subscribeJob(data.job_id, async (manifest) => {
-      await refreshGallery(manifest.asset_id);
-    });
+    subscribeJob(
+      data.job_id,
+      async (manifest) => {
+        await refreshGallery(manifest.asset_id);
+      },
+      `3D Model Üretiliyor · ${modelName}`,
+    );
   } catch (err) {
     appendLog(`HATA: ${err.message}`);
     setStatusPill('Hata', 'error');
+    setViewportBanner(false);
     el('btn-generate').disabled = false;
   }
 }
@@ -277,16 +328,22 @@ async function runRig() {
 
   el('btn-rig').disabled = true;
   setStatusPill('Rigleniyor...', 'running');
+  setViewportBanner(true, `İskeletlendiriliyor · ${selectedAsset.name}`, 'Rig işlemi başlatılıyor...');
   try {
     const res = await fetch('/api/rig', { method: 'POST', body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Rig başlatılamadı');
-    subscribeJob(data.job_id, async (manifest) => {
-      await refreshGallery(manifest.asset_id);
-    });
+    subscribeJob(
+      data.job_id,
+      async (manifest) => {
+        await refreshGallery(manifest.asset_id);
+      },
+      `İskeletlendiriliyor · ${selectedAsset.name}`,
+    );
   } catch (err) {
     appendLog(`HATA: ${err.message}`);
     setStatusPill('Hata', 'error');
+    setViewportBanner(false);
     el('btn-rig').disabled = false;
   }
 }
@@ -299,15 +356,21 @@ el('btn-animate').onclick = async () => {
   if (file) fd.append('anim_file', file);
   el('btn-animate').disabled = true;
   setStatusPill('Animasyon gömülüyor…', 'running');
+  setViewportBanner(true, `Animasyon Gömülüyor · ${selectedAsset.name}`, 'Blender retargeting başlatılıyor...');
   try {
     const res = await fetch('/api/animate', { method: 'POST', body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Animasyon başlatılamadı');
     el('anim-file').value = '';
-    subscribeJob(data.job_id, async manifest => refreshGallery(manifest.asset_id));
+    subscribeJob(
+      data.job_id,
+      async manifest => refreshGallery(manifest.asset_id),
+      `Animasyon Gömülüyor · ${selectedAsset.name}`,
+    );
   } catch (err) {
     appendLog('HATA: ' + err.message);
     setStatusPill('Hata', 'error');
+    setViewportBanner(false);
     el('btn-animate').disabled = !selectedAsset?.urls.rigged_glb;
   }
 };
