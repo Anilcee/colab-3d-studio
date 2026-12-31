@@ -16,6 +16,7 @@ import os
 import shutil
 import re
 import ctypes
+import secrets
 import subprocess
 import sys
 import urllib.request
@@ -694,27 +695,123 @@ def ensure_rig_env(
     return py, repo_dir, env
 
 
+class GenerationSession:
+    """One child per GPU queue. Only the queue thread dispatches requests."""
+
+    def __init__(self, use_ssd=True):
+        self.use_ssd = use_ssd
+        self.stopping = False
+        self.proc = None
+        self.engine = None
+        self.detail = ""
+        self.ready = False
+
+    def status(self):
+        proc = self.proc
+        alive = proc is not None and proc.poll() is None
+        engine = self.engine if proc is None or alive else None
+        return {"engine": engine, "ready": alive and self.ready, "detail": self.detail}
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        self.engine = None
+        self.detail = ""
+        self.ready = False
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def request(self, paths, engine, payload, on_log):
+        try:
+            self._dispatch(paths, engine, payload, on_log)
+        except BaseException:
+            self.close()
+            raise
+
+    def _dispatch(self, paths, engine, payload, on_log):
+        def log(message):
+            message = redact(message, paths.hf_token)
+            if message.startswith(("[SSD]", "[Model]", "[Snapshot]")):
+                self.detail = message[:160]
+            if on_log:
+                on_log(message)
+
+        if self.engine != engine or self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.engine = engine
+            self.detail = "Çalışma ortamı hazırlanıyor"
+            py, repo, env = ensure_gen_env(paths, engine=engine, on_log=log)
+            if self.stopping and payload["preload"]:
+                raise RuntimeError("Sunucu kapanıyor")
+            script = Path(__file__).with_name("gen_worker.py")
+            self.proc = subprocess.Popen(
+                [str(py), "-u", str(script), "--serve"], cwd=repo,
+                env={**_model_env(paths, env), "PYTHONIOENCODING": "utf-8"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+            self.repo = str(repo)
+            if self.stopping and payload["preload"]:
+                raise RuntimeError("Sunucu kapanıyor")
+        else:
+            log(f"[Model] {engine} bellekte hazır, yeniden kullanılıyor")
+        proc = self.proc
+        ack = "studio3d_done_" + secrets.token_hex(16)
+        payload.update(repo_dir=self.repo, models_root=str(paths.models), ack=ack)
+        if self.use_ssd:
+            payload["ssd"] = str(paths.local_scratch / "weights")
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+        last = ""
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line == ack:
+                self.ready = True
+                self.detail = "Hazır"
+                return
+            if line:
+                log(line)
+                last = redact(line, paths.hf_token)
+        raise RuntimeError(f"Pixal3D kapandı ({proc.wait()}): {last[-400:]}")
+
+
 def run_gen_worker(
     paths: StudioPaths,
-    out_dir: Path,
-    glb_path: Path,
+    out_dir: Path | None,
+    glb_path: Path | None,
     options: Dict[str, Any],
     on_log: Optional[LogFn] = None,
+    session: GenerationSession | None = None,
 ) -> None:
-    """Invoke gen_worker.py in the isolated generation virtualenv."""
     engine = options.get("engine", "pixal3d_mv")
+    preload = out_dir is None
+    if engine == "pixal3d_mv" and not preload and not any(
+        (out_dir / f"{name}.png").exists() for name in ("right", "back", "left")
+    ):
+        engine = "pixal3d"
+    payload = dict(out_dir=str(out_dir), glb_path=str(glb_path), preload=preload,
+                   options={**options, "engine": engine})
+    if session is not None:
+        if engine in ("pixal3d_mv", "pixal3d"):
+            session.request(paths, engine, payload, on_log)
+            return
+        session.close()
     py, repo_dir, env = ensure_gen_env(paths, engine=engine, on_log=on_log)
-    env = _model_env(paths, env)
-    worker_script = Path(__file__).resolve().parent / "gen_worker.py"
-    payload = {
-        "repo_dir": str(repo_dir),
-        "trellis_repo_dir": str(repo_dir.parent / "trellis2_repo"),
-        "models_root": str(paths.models),
-        "out_dir": str(out_dir),
-        "glb_path": str(glb_path),
-        "options": options,
-    }
-    _stream_cmd([str(py), "-u", str(worker_script), json.dumps(payload)], cwd=repo_dir, env=env, on_log=on_log)
+    payload.update(repo_dir=str(repo_dir), trellis_repo_dir=str(repo_dir.parent / "trellis2_repo"),
+                   models_root=str(paths.models))
+    worker_script = Path(__file__).with_name("gen_worker.py")
+    _stream_cmd([str(py), "-u", str(worker_script), json.dumps(payload)], cwd=repo_dir,
+                env=_model_env(paths, env), on_log=on_log)
 
 
 def run_rig_worker(
@@ -737,7 +834,7 @@ def run_rig_worker(
 
 
 def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
-                       anim_file: Optional[Path] = None, on_log: Optional[LogFn] = None) -> None:
+                       anim_file: Optional[Path | list[Path]] = None, on_log: Optional[LogFn] = None) -> None:
     """Reuse a live Blender interpreter. Never bootstrap a rig environment here."""
     exe = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     for key in ("rig_skintokens", "rig_mia"):
@@ -756,10 +853,13 @@ def run_animate_worker(paths: StudioPaths, input_glb: Path, output_glb: Path,
             continue
         break
     else:
-        raise RuntimeError("bpy içeren hazır SkinTokens veya MIA rig ortamı bulunamadı.")
+        if not isinstance(anim_file, list):
+            raise RuntimeError("bpy içeren hazır SkinTokens veya MIA rig ortamı bulunamadı.")
+        from .kimodo_manager import blender
+        py, env = blender(paths, on_log)
 
     if anim_file:
-        sources = [anim_file]
+        sources = anim_file if isinstance(anim_file, list) else [anim_file]
     else:
         quaternius_dir = paths.models / "Animations" / "quaternius_v1"
         base_url = "https://raw.githubusercontent.com/J-Ponzo/gltf-universal-animation-library/main/glTF"

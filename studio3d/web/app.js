@@ -120,9 +120,10 @@ async function fetchStatus() {
       snapEl.title = cachedSnaps.map((s) => `${s.label} (${s.size_mb} MB)`).join('\n');
     } else {
       snapEl.textContent = 'Drive Önbellek: İlk kurulumda kaydedilecek';
-      snapEl.title = 'Her motor sadece ilk çalıştırmada kurulur ve Drive içine tek .tar.zst dosyası olarak paketlenir (~20 sn açılış).';
+      snapEl.title = 'Her motor sadece ilk çalıştırmada kurulur ve Drive içine tek .tar.zst dosyası olarak paketlenir (açılış süresi Drive hızına bağlı).';
     }
   }
+  if (!data.demo_mode) watchModel();
   const badge = el('mode-badge');
   if (data.demo_mode) {
     badge.textContent = 'Demo / Yerel Mod';
@@ -348,15 +349,36 @@ async function runRig() {
   }
 }
 
+el('motion-mode').onchange = () => {
+  const ai = el('motion-mode').value === 'kimodo';
+  el('motion-panel').classList.toggle('hidden', !ai);
+  el('motion-file').classList.toggle('hidden', ai);
+  el('btn-animate').textContent = ai ? '4. Hareket Üret ve GLB’ye Göm' : '4. Gerçek Animasyon Göm (Bake GLB)';
+};
+
 el('btn-animate').onclick = async () => {
   if (!selectedAsset?.urls.rigged_glb) return;
   const fd = new FormData();
   fd.append('asset_id', selectedAsset.asset_id);
   const file = el('anim-file').files[0];
-  if (file) fd.append('anim_file', file);
+  const ai = el('motion-mode').value === 'kimodo';
+  if (ai) {
+    const prompt = el('motion-prompt').value.trim();
+    if (!prompt || prompt.replace(/\.+$/, '').includes('.')) return alert('Tek bir hareket cümlesi yazın.');
+    fd.append('anim_pack', 'kimodo');
+    fd.append('prompt', prompt);
+    for (const key of ['duration', 'count', 'seed']) {
+      const field = el('motion-' + key);
+      if (!field.reportValidity()) return;
+      fd.append(key, field.value);
+    }
+    fd.append('cpu', el('motion-cpu').checked);
+    fd.append('postprocess', el('motion-post').checked);
+  } else if (file) fd.append('anim_file', file);
+  const label = (ai ? 'Kimodo' : 'Animasyon Gömülüyor') + ' · ' + selectedAsset.name;
   el('btn-animate').disabled = true;
   setStatusPill('Animasyon gömülüyor…', 'running');
-  setViewportBanner(true, `Animasyon Gömülüyor · ${selectedAsset.name}`, 'Blender retargeting başlatılıyor...');
+  setViewportBanner(true, label, ai ? 'Kimodo hazırlanıyor…' : 'Blender retargeting başlatılıyor...');
   try {
     const res = await fetch('/api/animate', { method: 'POST', body: fd });
     const data = await res.json();
@@ -365,7 +387,7 @@ el('btn-animate').onclick = async () => {
     subscribeJob(
       data.job_id,
       async manifest => refreshGallery(manifest.asset_id),
-      `Animasyon Gömülüyor · ${selectedAsset.name}`,
+      label,
     );
   } catch (err) {
     appendLog('HATA: ' + err.message);
@@ -625,6 +647,31 @@ for (const [id, title] of [
   });
 }
 lightbox.addEventListener('click', () => lightbox.classList.add('hidden'));
+
+async function watchModel() {
+  const bar = el('model-status');
+  let delay = 2500;
+  try {
+    const response = await fetch('/api/model-status', { cache: 'no-store' });
+    if (!response.ok) throw new Error(response.status);
+    const data = await response.json();
+    const name = data.engine === 'pixal3d' ? 'Pixal3D' : 'Pixal3D MV';
+    const failed = data.preload === 'error' && !data.engine;
+    const loading = ['queued', 'running'].includes(data.preload) || data.engine;
+    bar.classList.toggle('hidden', !loading && !failed);
+    bar.classList.toggle('text-amber-300', failed);
+    bar.classList.toggle('text-sky-300', !failed);
+    bar.textContent = failed ? 'Ön yükleme başarısız. Üretimde tekrar denenecek. ' + data.error
+      : data.ready ? name + ' · Bellekte hazır'
+      : name + ' · ' + (data.detail || 'Ön yükleme bekliyor');
+    bar.title = [bar.textContent, ...(data.timings || [])].join('\n');
+    if (data.ready || !loading) delay = 8000;
+  } catch {
+    bar.classList.add('hidden');
+    delay = 8000;
+  }
+  setTimeout(watchModel, delay);
+}
 
 fetchStatus();
 refreshGallery();

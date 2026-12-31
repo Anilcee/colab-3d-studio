@@ -34,7 +34,7 @@ from studio3d.config import DEFAULT_MV_ANGLES, PROFILES, QUALITY_PRESETS, Studio
 from studio3d.cv_tools import align_multiview_images, run_post_gen_qa
 from studio3d.mesh_ops import bake_demo_glb, build_demo_humanoid_glb, inspect_glb, load_trimesh, optimize_glb
 from studio3d.review import generate_review_sheet
-from studio3d.workers.env_manager import redact
+from studio3d.workers.env_manager import GenerationSession, redact
 from studio3d.workers.snapshots import list_snapshot_statuses
 
 MAX_IMAGE_BYTES = 16 * 1024**2
@@ -49,7 +49,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 @dataclass
 class JobState:
     job_id: str
-    kind: str  # "generate" | "rig" | "animate"
+    kind: str  # "preload" | "generate" | "rig" | "animate"
     status: str = "queued"
     asset_id: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -65,8 +65,9 @@ class JobState:
 class JobManager:
     """Single-GPU sequential job runner so generation and rigging never collide in VRAM."""
 
-    def __init__(self, paths: StudioPaths) -> None:
+    def __init__(self, paths: StudioPaths, local_ssd=True) -> None:
         self.paths = paths
+        self.generation = GenerationSession(use_ssd=local_ssd and paths.local_scratch != paths.root / ".scratch")
         self.jobs: Dict[str, JobState] = {}
         self._ready = threading.Condition()
         self._pending = {}
@@ -111,7 +112,14 @@ class JobManager:
             for key in list(self._pending):
                 self.cancel(key)
             self._ready.notify_all()
+        self.generation.stopping = True
+        proc = self.generation.proc
+        if proc is not None and proc.poll() is None and any(
+            j.kind == "preload" and j.status == "running" for j in self.jobs.copy().values()
+        ):
+            proc.terminate()
         self._thread.join()
+        self.generation.close()
 
     def _worker_loop(self) -> None:
         while True:
@@ -125,6 +133,8 @@ class JobManager:
                 state.status = "running"
                 state.append("Starting execution...")
             try:
+                if state.kind in ("rig", "animate"):
+                    self.generation.close()
                 res = fn(state)
                 state.result = res
                 state.status = "done"
@@ -181,16 +191,29 @@ def create_app(
     demo_mode: bool = False,
     paths: StudioPaths | None = None,
     auth_token: str | None = None,
+    preload: bool = False,
+    local_ssd: bool = True,
 ) -> FastAPI:
     paths = paths or detect_paths(workspace_dir=workspace_dir, demo_mode=demo_mode)
     paths.ensure_dirs()
-    manager = JobManager(paths)
+    manager = JobManager(paths, local_ssd=local_ssd)
+    preload_job = None
+
+    def warm_up(job):
+        from studio3d.workers.env_manager import run_gen_worker
+        run_gen_worker(paths, None, None, {"engine": "pixal3d_mv"},
+                       on_log=job.append, session=manager.generation)
+        return {"engine": "pixal3d_mv"}
+
     token = auth_token if auth_token is not None else os.getenv("STUDIO3D_TOKEN")
     assets_lock = threading.RLock()
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal preload_job
         try:
+            if preload and not paths.demo_mode and _detect_gpu()["available"]:
+                preload_job = manager.submit("preload", warm_up)
             yield
         finally:
             await asyncio.to_thread(manager.close)
@@ -238,6 +261,17 @@ def create_app(
         if not html_path.exists():
             raise HTTPException(status_code=404, detail="Web UI not found.")
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/model-status")
+    def model_status():
+        info = manager.generation.status()
+        if preload_job:
+            info["preload_job_id"] = preload_job.job_id
+            info["timings"] = [line[:200] for line in preload_job.logs
+                               if any(t in line for t in ("saniyede hazır", "GB aktarıldı", "hazır ·", "Drive kullanılacak"))][-4:]
+            if preload_job.status in ("running", "queued", "error") and not info["ready"]:
+                info.update(preload=preload_job.status, error=preload_job.error)
+        return info
 
     @app.get("/api/status")
     def status() -> Dict[str, Any]:
@@ -382,6 +416,7 @@ def create_app(
                         out_dir=out_dir,
                         glb_path=glb_path,
                         options=worker_opts,
+                        session=manager.generation,
                         on_log=job.append,
                     )
                     glb_info = inspect_glb(glb_path)
@@ -608,6 +643,7 @@ def create_app(
             duration = round(time.monotonic() - t0, 2)
             manifest.pop("animated_file", None)
             manifest.pop("animations", None)
+            manifest.pop("kimodo", None)
             manifest["rigged_file"] = dest_glb.name
             manifest["rig_engine"] = rig_engine
             manifest["rig_info"] = rig_info
@@ -627,15 +663,29 @@ def create_app(
 
     @app.post("/api/animate")
     def start_animate(asset_id: str = Form(...), anim_pack: str = Form("standard"),
-                      anim_file: Optional[UploadFile] = File(None)):
-        if anim_pack != "standard" and not (anim_pack == "custom" and anim_file):
+                      anim_file: Optional[UploadFile] = File(None),
+                      prompt: str = Form("", max_length=400),
+                      duration: int = Form(5, ge=1, le=10), count: int = Form(1, ge=1, le=4),
+                      seed: int = Form(42, ge=0, le=2147483647),
+                      cpu: bool = Form(False), postprocess: bool = Form(True)):
+        motion = anim_pack == "kimodo"
+        if motion:
+            prompt = " ".join(prompt.split()).rstrip(".").strip()
+            if not prompt or "." in prompt or "\x00" in prompt or anim_file:
+                raise HTTPException(400, "Kimodo için tek cümle yazın ve özel GLB seçimini kaldırın.")
+            gpu = _detect_gpu()
+            if paths.demo_mode or not gpu["available"]:
+                raise HTTPException(409, "Kimodo için GPU etkin bir Colab oturumu gerekiyor.")
+            settings = dict(prompt=prompt, duration=duration, count=count, seed=seed,
+                            cpu=cpu or 0 < gpu.get("vram_gb", 0) < 17, postprocess=postprocess)
+        elif anim_pack != "standard" and not (anim_pack == "custom" and anim_file):
             raise HTTPException(400, "Geçersiz animasyon paketi.")
         if anim_file:
             if not (anim_file.filename or "").lower().endswith(".glb"):
                 raise HTTPException(400, "Animasyon paketi .glb olmalı.")
             if not anim_file.size or anim_file.size > MAX_GLB_BYTES:
                 raise HTTPException(413, "Animasyon paketi boş veya çok büyük.")
-        use_demo = not anim_file and (paths.demo_mode or not _detect_gpu()["available"])
+        use_demo = not motion and not anim_file and (paths.demo_mode or not _detect_gpu()["available"])
 
         def cleanup():
             shutil.rmtree(staged, ignore_errors=True)
@@ -648,12 +698,20 @@ def create_app(
                     bake_demo_glb(rig, output)
                 else:
                     from studio3d.workers.env_manager import run_animate_worker
+                    sources = custom
+                    if motion:
+                        from studio3d.workers.kimodo_manager import generate
+                        sources = generate(paths, staged, settings, job.append)
                     job.append("Blender · Hareketler iskelete aktarılıyor (30 FPS)")
-                    run_animate_worker(paths, rig, output, custom, on_log=job.append)
+                    run_animate_worker(paths, rig, output, sources, on_log=job.append)
                 info = inspect_glb(output, for_bake=True, source_only=True)
                 if not info["rigged"] or not info["triangles"] or not info["animations"]:
                     raise ValueError("Animasyonlu rig doğrulanamadı.")
                 dest = folder / f"{safe_name(manifest['name'])}_{job.job_id}_animated.glb"
+                if motion:
+                    manifest["kimodo"] = settings
+                else:
+                    manifest.pop("kimodo", None)
                 manifest.update(animated_file=dest.name, animations=info["animations"])
                 with assets_lock:
                     shutil.copyfile(output, dest)

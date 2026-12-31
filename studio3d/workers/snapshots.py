@@ -227,6 +227,8 @@ def restore_env_snapshot(
                     _extract(stream, stage, env_key, target_dir)
             ready = stage / env_key
             entry = {"rig_mia": "app.py", "rig_skintokens": "demo.py"}.get(env_key, "inference_mv.py")
+            if env_key.startswith("motion_"):
+                entry = "kimodo.ready"
             if not (ready / "repo" / entry).is_file() or not any(
                 (ready / "venv" / py).is_file() for py in ("bin/python", "Scripts/python.exe")
             ):

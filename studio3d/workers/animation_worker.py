@@ -296,13 +296,41 @@ def stabilize_hips(hip_positions, left_ankle_z, right_ankle_z, rest_left_z, rest
     return pos
 
 
+def soma_track(path):
+    """Convert Kimodo SOMA global transforms from Y-up to Blender Z-up."""
+    with np.load(path, allow_pickle=False) as f:
+        names = f["names"].tolist()
+        rest, xyz, rot = f["rest"], f["posed_joints"], f["global_rot_mats"]
+    if (len(set(names)) != 77 or rest.shape != (77, 3) or not 2 <= len(xyz) <= 300
+            or xyz.shape != (len(xyz), 77, 3) or rot.shape != (len(xyz), 77, 3, 3)
+            or not all(np.isfinite(v).all() for v in (rest, xyz, rot))):
+        raise ValueError("Geçersiz SOMA hareketi")
+    roles = dict(Hips="Hips", Spine="Spine1", Spine1="Spine2", Spine2="Chest",
+                 Neck="Neck1", Head="Head")
+    for side in ("Left", "Right"):
+        for part in ("Shoulder", "Arm", "ForeArm", "Hand", "Foot", "ToeBase"):
+            roles[side + part] = side + part
+        roles[side + "UpLeg"] = side + "Leg"
+        roles[side + "Leg"] = side + "Shin"
+    zup = np.array([[1., 0, 0], [0, 0, -1], [0, 1, 0]])
+    ix = [names.index(n) for n in roles.values()]
+    return roles, rest[ix] @ zup.T, xyz[:, ix] @ zup.T, zup @ rot[:, ix] @ zup.T
+
+
 def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False):
     import bpy
     from mathutils import Matrix, Quaternion, Vector
 
     if accepted_names is None:
         accepted_names = set()
-    sm, sr, sl = skeleton(src)
+    soma = src is None
+    if soma:
+        sm, rest, xyz, orientations = soma_track(source_name)
+        sr = {key: Matrix.Translation(Vector(pos)) for key, pos in zip(sm, rest)}
+        sl = sum((sr[side + a].translation - sr[side + b].translation).length
+                 for side in ("Left", "Right") for a, b in (("UpLeg", "Leg"), ("Leg", "Foot"))) / 2
+    else:
+        sm, sr, sl = skeleton(src)
     dm, dr, dl = skeleton(dst)
     ratio = dl / max(sl, 1e-6)
     inverse = dst.matrix_world.inverted()
@@ -317,7 +345,7 @@ def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False)
     ancestors = {}
     axes = {}
     for key in matched:
-        source_parents = {b.name for b in src.pose.bones[sm[key]].parent_recursive}
+        source_parents = set(sm.values()) if soma else {b.name for b in src.pose.bones[sm[key]].parent_recursive}
         ancestors[key] = next((roles[b.name] for b in dst.pose.bones[dm[key]].parent_recursive
                                if b.name in roles and sm[roles[b.name]] in source_parents), None)
         axes[key] = np.array(dr[key].to_quaternion().to_matrix())
@@ -329,14 +357,17 @@ def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False)
     rest_left_z = float((dst.matrix_world @ left_foot.bone.matrix_local).translation.z) if left_foot else None
     rest_right_z = float((dst.matrix_world @ right_foot.bone.matrix_local).translation.z) if right_foot else None
     hips = dst.pose.bones[dm["Hips"]]
-    data = src.animation_data
-    if not data:
-        raise ValueError("Kaynakta iskelet animasyonu yok.")
-    clips = [(track.name, strip.action, getattr(strip, "action_slot", None))
-             for track in data.nla_tracks for strip in track.strips if strip.action]
-    if not clips and data.action:
-        clips.append((data.action.name, data.action, getattr(data, "action_slot", None)))
-    data.use_nla = False
+    if soma:
+        clips = [(Path(source_name).stem, None, None)]
+    else:
+        data = src.animation_data
+        if not data:
+            raise ValueError("Kaynakta iskelet animasyonu yok.")
+        clips = [(track.name, strip.action, getattr(strip, "action_slot", None))
+                 for track in data.nla_tracks for strip in track.strips if strip.action]
+        if not clips and data.action:
+            clips.append((data.action.name, data.action, getattr(data, "action_slot", None)))
+        data.use_nla = False
     out = dst.animation_data_create()
     out.use_nla = False
     source_lower = source_name.lower()
@@ -363,11 +394,14 @@ def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False)
             print(f"Atlandı (tekrar): {name}", flush=True)
             continue
 
-        data.action = action
-        if slot:
-            data.action_slot = slot
-        action.name = "source_" + name
-        start, end = action.frame_range
+        if soma:
+            start, end = 0, len(xyz) - 1
+        else:
+            data.action = action
+            if slot:
+                data.action_slot = slot
+            action.name = "source_" + name
+            start, end = action.frame_range
         times = sample_times(start, end)
         if times is None:
             print(f"Atlandı (geçersiz süre): {name}", flush=True)
@@ -381,10 +415,17 @@ def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False)
         right_ankle_z = [] if right_foot else None
         rot_tracks = {k: [] for k in matched}
         for t in times:
-            scene.frame_set(math.floor(t), subframe=float(t - math.floor(t)))
-            samples = {k: src.matrix_world @ src.pose.bones[sm[k]].matrix for k in matched}
-            motion = {k: np.array((samples[k].to_quaternion() @ rest_inverse[k]).to_matrix())
-                      for k in matched}
+            if soma:
+                frame = int(round(t))
+                motion = {k: r for k, r in zip(sm, orientations[frame]) if k in matched}
+                # SOMA neutral joints are pelvis-relative, posed joints are world-space.
+                hip_delta = Vector(xyz[frame, 0] - xyz[0, 0])
+            else:
+                scene.frame_set(math.floor(t), subframe=float(t - math.floor(t)))
+                samples = {k: src.matrix_world @ src.pose.bones[sm[k]].matrix for k in matched}
+                motion = {k: np.array((samples[k].to_quaternion() @ rest_inverse[k]).to_matrix())
+                          for k in matched}
+                hip_delta = samples["Hips"].translation - sr["Hips"].translation
             rotations = local_rotations(motion, facing, corrections, ancestors, axes)
             poses = {}
             q_map = {}
@@ -412,7 +453,7 @@ def bake(src, dst, scene, *, accepted_names=None, source_name="", curated=False)
                     rot_tracks[key].append((q.w, q.x, q.y, q.z))
                     if bone == hips:
                         cur_hip = dr[key].translation + ratio * (
-                            facing_rotation @ (samples[key].translation - sr[key].translation))
+                            facing_rotation @ hip_delta)
                         pose = bone.bone.convert_local_to_pose(Matrix.Identity(4), local, **args)
                         pose.translation = inverse @ cur_hip
                         location = bone.bone.convert_local_to_pose(
@@ -499,12 +540,12 @@ def main(target, sources, output, curated=False):
     accepted_names = set()
     for path in sources:
         before = set(bpy.data.actions)
-        src, imported = load(path)
+        src, imported = (None, []) if path.endswith(".npz") else load(path)
         originals = set(bpy.data.actions) - before
         count = bake(
             src, dst, scene,
             accepted_names=accepted_names,
-            source_name=Path(path).name,
+            source_name=path if src is None else Path(path).name,
             curated=curated,
         )
         baked += count

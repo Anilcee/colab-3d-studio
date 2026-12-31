@@ -6,6 +6,9 @@ MyDrive/FrozenTowers3D/models if already downloaded from earlier V3/V4 notebooks
 
 from __future__ import annotations
 
+import gc
+import shutil
+import time
 import json
 import math
 import os
@@ -71,7 +74,66 @@ def _valid_weight_file(path: Path) -> bool:
     return True
 
 
-def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None) -> Path:
+def stage_weights(required, roots, cache, reserve=10 * 1024**3):
+    """Copy only the selected checkpoints. Keep resumable partial files on the VM."""
+    started = time.monotonic()
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        local = [cache / key for key in ("pipeline", "dino", "birefnet")]
+        for folder in local:
+            folder.mkdir(exist_ok=True)
+        tasks = []
+        total = 0
+        for src in dict.fromkeys(required):
+            index = next(i for i, root in enumerate(roots) if src.is_relative_to(root))
+            rel = src.relative_to(roots[index])
+            if ".." in rel.parts:
+                raise ValueError("Geçersiz ağırlık yolu")
+            dest = local[index] / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            stamp = dest.with_name(dest.name + ".source")
+            stat = src.stat()
+            identity = json.dumps([str(src), stat.st_size, stat.st_mtime_ns])
+            same = stamp.is_file() and stamp.read_text() == identity
+            if same and dest.is_file() and dest.stat().st_size == stat.st_size and _valid_weight_file(dest):
+                continue
+            if not same or (part.exists() and part.stat().st_size > stat.st_size):
+                part.unlink(missing_ok=True)
+            offset = part.stat().st_size if part.exists() else 0
+            total += stat.st_size - offset
+            tasks.append((src, dest, part, stamp, identity, offset))
+        if total and shutil.disk_usage(cache).free < total + reserve:
+            raise OSError("SSD alanı yetersiz")
+        copied = 0
+        last = 0
+        for src, dest, part, stamp, identity, offset in tasks:
+            dest.unlink(missing_ok=True)
+            stamp.write_text(identity)
+            with src.open("rb") as inp, part.open("ab") as out:
+                inp.seek(offset)
+                while chunk := inp.read(8 * 1024**2):
+                    out.write(chunk)
+                    copied += len(chunk)
+                    if time.monotonic() - last >= 2:
+                        print(f"[SSD] {copied/1e9:.2f}/{total/1e9:.2f} GB · {src.name}", flush=True)
+                        last = time.monotonic()
+            after = src.stat()
+            if (part.stat().st_size != after.st_size or
+                    json.dumps([str(src), after.st_size, after.st_mtime_ns]) != identity):
+                raise OSError(f"Eksik veya değişen dosya: {src.name}")
+            part.replace(dest)
+            if not _valid_weight_file(dest):
+                dest.unlink()
+                raise OSError(f"Geçersiz kopya: {src.name}")
+        print(f"[SSD] Hazır · {copied/1e9:.2f} GB aktarıldı · {time.monotonic()-started:.1f} sn", flush=True)
+        return local
+    except OSError as exc:
+        print(f"[SSD] {exc} · Drive kullanılacak", flush=True)
+        return roots
+
+
+def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None, cache=None) -> Path:
     """Download only the needed .safetensors into Drive once (skips ~22 GB unused files)."""
     from huggingface_hub import hf_hub_download, snapshot_download  # type: ignore
 
@@ -143,6 +205,11 @@ def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None
     if missing:
         raise RuntimeError(f"Incomplete model cache: {missing}")
 
+    if cache is not None:
+        model_dir, dino_dir, birefnet_dir = stage_weights(
+            required, (model_dir, dino_dir, birefnet_dir), cache
+        )
+
     cfg["args"]["rembg_model"]["args"]["model_name"] = str(birefnet_dir)
     if is_tre:
         cfg["args"]["image_cond_model"]["args"]["model_name"] = str(dino_dir)
@@ -154,13 +221,13 @@ def prepare_weights_on_drive(models_root: Path, engine: str, api_mod: Any = None
     return model_dir
 
 
-def main() -> None:
-    payload = json.loads(sys.argv[1])
+def generate(payload, state):
     repo_dir = Path(payload["repo_dir"])
     trellis_repo_dir = Path(payload.get("trellis_repo_dir", repo_dir))
     models_root = Path(payload["models_root"])
-    out_dir = Path(payload["out_dir"])
-    glb_path = Path(payload["glb_path"])
+    if not payload.get("preload"):
+        out_dir = Path(payload["out_dir"])
+        glb_path = Path(payload["glb_path"])
     opt = payload["options"]
     engine = opt["engine"]
 
@@ -171,20 +238,32 @@ def main() -> None:
     print(f"[gen_worker] Motor={engine} | GPU={torch.cuda.get_device_name(0)}", flush=True)
 
     if engine in ("pixal3d_mv", "pixal3d"):
-        sys.path.insert(0, str(repo_dir))
+        if not state:
+            sys.path.insert(0, str(repo_dir))
         os.chdir(str(repo_dir))
         import o_voxel  # type: ignore
 
-        view_names = [k for k in ("front", "right", "back", "left") if (out_dir / f"{k}.png").exists()]
-        use_mv = engine == "pixal3d_mv" and len(view_names) >= 2
+        view_names = [] if payload.get("preload") else [k for k in ("front", "right", "back", "left") if (out_dir / f"{k}.png").exists()]
+        use_mv = engine == "pixal3d_mv" and (payload.get("preload") or len(view_names) >= 2)
         if use_mv:
             import inference_mv as api  # type: ignore
         else:
             import inference as api  # type: ignore
             engine = "pixal3d"
 
-        model_dir = prepare_weights_on_drive(models_root, engine, api_mod=api)
-        pipe = api.init_pipeline(str(model_dir), low_vram=True)
+        if not state:
+            cache = Path(payload["ssd"]) / engine if payload.get("ssd") else None
+            model_dir = prepare_weights_on_drive(models_root, engine, api_mod=api, cache=cache)
+            start = time.monotonic()
+            print(f"[Model] {engine} yükleniyor", flush=True)
+            pipe = api.init_pipeline(str(model_dir), low_vram=True)
+            print(f"[Model] {engine} hazır · {time.monotonic()-start:.1f} sn", flush=True)
+            state.update(engine=engine, pipe=pipe)
+        if state["engine"] != engine:
+            raise RuntimeError("Worker motoru değişti")
+        pipe = state["pipe"]
+        if payload.get("preload"):
+            return
 
         kwargs = {
             "seed": int(opt["seed"]),
@@ -294,4 +373,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1] == "--serve":
+        state = {}
+        for line in sys.stdin:
+            request = json.loads(line)
+            generate(request, state)
+            gc.collect()
+            print("\n" + request["ack"], flush=True)
+    else:
+        generate(json.loads(sys.argv[1]), {})
