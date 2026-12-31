@@ -62,6 +62,10 @@ def generate(paths, stage, settings, log):
             log("Hareket önbelleği okunamadı, yeniden üretiliyor")
     if not sys.platform.startswith("linux"):
         raise RuntimeError("Kimodo üretimi için Colab GPU oturumu açın.")
+    if not env._model_env(paths, {}).get("HF_TOKEN"):
+        raise RuntimeError("Yeni Kimodo hareketi için Meta-Llama-3-8B-Instruct erişimi olan bir "
+                           "Hugging Face hesabı gerekiyor. Colab Secrets’a HF_TOKEN ekleyip "
+                           "2. ve 3. hücreleri yeniden çalıştırın. Hazır hareketler anahtarsız kullanılabilir.")
     py, variables = environment(paths, log)
     variables["TEXT_ENCODER_MODE"] = "local"
     variables["LOCAL_CACHE"] = "true"

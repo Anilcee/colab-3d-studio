@@ -25,6 +25,8 @@ Aynı Pixal3D motoru art arda üretimlerde bellekte kalır. Motor değiştiğind
 
 ## NVIDIA Kimodo ile metinden animasyon
 
+Yeni hareket üretmek için [Meta Llama 3 8B Instruct erişimini](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct) alın. Aynı hesaptan [okuma anahtarı](https://huggingface.co/settings/tokens) oluşturup Colab Secrets içine HF_TOKEN adıyla kaydedin ve defter erişimini açın. Hazır hareketler ve önceden kaydedilmiş Kimodo çıktıları bu anahtarı gerektirmez.
+
 Colab GPU oturumunda rigli bir GLB seçin. Sadece animasyon üretecekseniz 3. hücrede **PRELOAD_PIXAL_MV** seçeneğini kapatın. Animasyon kaynağından **NVIDIA Kimodo** seçip tek bir İngilizce cümle girin. Örneğin `A person steps forward and slowly raises both hands`.
 
 - Süre 1–10 saniye, aday sayısı 1–4. Her aday 30 FPS olarak ayrı bir klibe aktarılır. Yeni GLB orijinal rig üzerinden üretilir. Daha önce gömülen klipleri korumak istiyorsanız önce mevcut animasyonlu GLB’yi indirin.

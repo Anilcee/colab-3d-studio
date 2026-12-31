@@ -41,7 +41,12 @@ def test_kimodo_cached_batch(tmp_path, monkeypatch):
         for index in (1, 2):
             fake_motion(cwd / f"Kimodo_{index:02}.npz")
     monkeypatch.setattr(kimodo.env, "_stream_cmd", run)
+    import pytest
+    paths.hf_token = ""
+    with pytest.raises(RuntimeError, match="HF_TOKEN"):
+        kimodo.generate(paths, tmp_path, settings, print)
     for name in ("a", "b"):
+        paths.hf_token = "test" if name == "a" else ""
         folder = tmp_path / name
         folder.mkdir()
         assert len(kimodo.generate(paths, folder, settings, print)) == 2
